@@ -21,6 +21,8 @@ import winsound
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
+
 # ---- settings -------------------------------------------------------------
 PORT = 47821
 CORNER = "bottom-right"     # top-left | top-right | bottom-left | bottom-right
@@ -217,42 +219,106 @@ def move_window(hwnd, x, y, w, h):
     user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE)
 
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+gdi32 = ctypes.windll.gdi32
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateDIBSection.restype = ctypes.c_void_p
+gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
+                                   ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+user32.GetDC.restype = ctypes.c_void_p
+user32.GetDC.argtypes = [ctypes.c_void_p]
+user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.UpdateLayeredWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.POINTER(wintypes.POINT),
+                                       ctypes.POINTER(wintypes.SIZE), ctypes.c_void_p,
+                                       ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
+                                       ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
+
+
+def present(hwnd, x, y, bgra):
+    """Show a premultiplied BGRA image (h, w, 4 uint8) as the window's per-pixel-alpha content."""
+    h, w = bgra.shape[:2]
+    screen = user32.GetDC(None)
+    mem = gdi32.CreateCompatibleDC(screen)
+    bmi = BITMAPINFOHEADER(biSize=ctypes.sizeof(BITMAPINFOHEADER), biWidth=w, biHeight=-h,
+                           biPlanes=1, biBitCount=32)
+    bits = ctypes.c_void_p()
+    bmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    ctypes.memmove(bits, bgra.ctypes.data, w * h * 4)
+    old = gdi32.SelectObject(mem, bmp)
+    blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+    user32.UpdateLayeredWindow(hwnd, screen, ctypes.byref(wintypes.POINT(x, y)),
+                               ctypes.byref(wintypes.SIZE(w, h)), mem,
+                               ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(blend), 2)  # ULW_ALPHA
+    gdi32.SelectObject(mem, old)
+    gdi32.DeleteObject(bmp)
+    gdi32.DeleteDC(mem)
+    user32.ReleaseDC(None, screen)
+
+
+def bgr(color):
+    return np.array([int(color[5:7], 16), int(color[3:5], 16), int(color[1:3], 16)], np.float32) / 255
+
+
+def stamp(buf, cx, cy, ext, alpha_fn, rgb):
+    """Composite a radial shape (alpha_fn of distance from cx, cy) over buf, premultiplied."""
+    h, w = buf.shape[:2]
+    x0, x1 = max(0, int(cx - ext)), min(w, int(cx + ext) + 1)
+    y0, y1 = max(0, int(cy - ext)), min(h, int(cy + ext) + 1)
+    if x0 >= x1 or y0 >= y1:
+        return
+    ys, xs = np.ogrid[y0:y1, x0:x1]
+    a = alpha_fn(np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2).astype(np.float32))[..., None]
+    region = buf[y0:y1, x0:x1]
+    region[..., :3] = rgb * a + region[..., :3] * (1 - a)
+    region[..., 3:] = a + region[..., 3:] * (1 - a)
+
+
+WHITE = np.ones(3, np.float32)
+
+
 class Pointer:
-    """A click-through canvas over the mouse's monitor: a pulsing ring around
-    the cursor and a marching dotted line from it to the new card. It tracks
-    the mouse live and goes invisible when the cue ends."""
+    """A click-through, per-pixel-alpha window: a soft glowing ring around the
+    cursor and a dotted line of glowing dots that fade out toward the new card.
+    It tracks the mouse live and fades out when the cue ends."""
 
     def __init__(self, root, scale):
         self.s = scale
-        self.cue = None           # dict(rect_fn, color, t0)
-        self.monitor = None
-        self.origin = (0, 0)
+        self.cue = None           # dict(rect_fn, rgb, t0)
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
-        self.win.configure(bg=KEY)
         self.win.attributes("-topmost", True)
-        self.win.attributes("-transparentcolor", KEY)
-        self.win.attributes("-alpha", 0.0)
-        self.canvas = tk.Canvas(self.win, bg=KEY, highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
         self.win.update_idletasks()
         self.hwnd = user32.GetParent(self.win.winfo_id())
         style = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
         user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
                                  | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT)
-        move_window(self.hwnd, 0, 0, 1, 1)
+        self.hide()
 
     def show(self, rect_fn, color):
         """rect_fn() -> the card's screen rect (x0, y0, x1, y1), or None once it's gone."""
         if POINTER_TIME:
-            self.cue = dict(rect_fn=rect_fn, color=color, t0=time.time())
+            self.cue = dict(rect_fn=rect_fn, rgb=bgr(color), t0=time.time())
 
     def hide(self):
         self.cue = None
-        self.monitor = None
-        self.canvas.delete("all")
-        self.win.attributes("-alpha", 0.0)
-        move_window(self.hwnd, 0, 0, 1, 1)
+        present(self.hwnd, 0, 0, np.zeros((1, 1, 4), np.uint8))
 
     def step(self, now):
         if not self.cue:
@@ -262,56 +328,45 @@ class Pointer:
         if age > POINTER_TIME or rect is None:
             self.hide()
             return
-        hmon, (left, top, right, bottom) = monitor_under_mouse(full=True)
-        if hmon != self.monitor:
-            self.monitor = hmon
-            self.origin = (left, top)
-            self.win.geometry(f"{right - left}x{bottom - top}")
-            self.win.update_idletasks()
-            move_window(self.hwnd, left, top, right - left, bottom - top)
-            self.win.attributes("-alpha", 1.0)
-        ox, oy = self.origin
+        s, rgb = self.s, self.cue["rgb"]
+        fade = min(1.0, age / 0.15, (POINTER_TIME - age) / 0.4)  # fade in, then out
         pt = cursor_pos()
-        mx, my = pt.x - ox, pt.y - oy
         x0, y0, x1, y1 = rect
-        tx = min(max(mx, x0), x1) - ox   # nearest point on the card
-        ty = min(max(my, y0), y1) - oy
-        color = self.cue["color"]
-        s = self.s
-        # Shrink everything away over the last 0.3 s.
-        fade = min(1.0, (POINTER_TIME - age) / 0.3)
-        c = self.canvas
-        c.delete("all")
-        # Ring: a steady ring plus a ripple that keeps expanding out of it.
-        r = (24 + 3 * math.sin(age * 10)) * s * fade
-        c.create_oval(mx - r, my - r, mx + r, my + r, outline=color, width=max(1, int(3 * s * fade)))
-        ripple = (age % 0.7) / 0.7
-        rr = r + ripple * 30 * s
-        c.create_oval(mx - rr, my - rr, mx + rr, my + rr,
-                      outline=blend(color, "#ffffff", 0.3), width=max(1, int(2 * s * (1 - ripple) * fade)))
-        # Dotted line from the ring to the card, dots marching toward the card.
-        dx, dy = tx - mx, ty - my
+        tx, ty = min(max(pt.x, x0), x1), min(max(pt.y, y0), y1)  # nearest point on the card
+        # Only draw the box that holds the ring and the line.
+        pad = int(70 * s)
+        bx, by = min(pt.x, tx) - pad, min(pt.y, ty) - pad
+        bw, bh = abs(pt.x - tx) + 2 * pad, abs(pt.y - ty) + 2 * pad
+        buf = np.zeros((bh, bw, 4), np.float32)
+        mx, my = pt.x - bx, pt.y - by
+        # Ring: a soft halo with a crisp-ish centre line, plus a ripple spreading out.
+        r = (24 + 3 * math.sin(age * 10)) * s
+        halo, line = 9 * s, 2.2 * s
+        stamp(buf, mx, my, r + 3 * halo,
+              lambda d: fade * (0.35 * np.exp(-((d - r) / halo) ** 2) + 0.9 * np.exp(-((d - r) / line) ** 2)),
+              rgb)
+        ripple = (age % 0.8) / 0.8
+        rr, ra = r + ripple * 38 * s, (1 - ripple) ** 1.5 * 0.6 * fade
+        stamp(buf, mx, my, rr + 8 * s, lambda d: ra * np.exp(-((d - rr) / (3 * s)) ** 2),
+              rgb * 0.6 + WHITE * 0.4)
+        # Dots from the ring to the card, marching toward it and fading out on the way.
+        dx, dy = tx - pt.x, ty - pt.y
         dist = math.hypot(dx, dy)
-        start = r + 10 * s
-        if dist <= start:
-            return
-        ux, uy = dx / dist, dy / dist
-        gap = 16 * s
-        d = start + (age * 90 * s) % gap
-        while d < dist - 4 * s:
-            k = (d - start) / max(1.0, dist - start)       # 0 near the mouse, 1 at the card
-            dot = (3.2 - 1.4 * k) * s * fade
-            px_, py_ = mx + ux * d, my + uy * d
-            c.create_oval(px_ - dot, py_ - dot, px_ + dot, py_ + dot, outline="",
-                          fill=blend(blend(color, "#ffffff", 0.35), color, k))
-            d += gap
-        # Arrowhead just outside the ring, pointing at the card.
-        a = start - 4 * s
-        hx, hy = mx + ux * (a + 10 * s), my + uy * (a + 10 * s)
-        bx, by = mx + ux * a, my + uy * a
-        w = 6 * s * fade
-        c.create_polygon(hx, hy, bx - uy * w, by + ux * w, bx + uy * w, by - ux * w,
-                         fill=color, outline="")
+        start = r + 12 * s
+        if dist > start:
+            ux, uy = dx / dist, dy / dist
+            gap = 18 * s
+            d = start + (age * 100 * s) % gap
+            while d < dist - 4 * s:
+                k = (d - start) / max(1.0, dist - start)        # 0 at the ring, 1 at the card
+                op = fade * (1 - k) ** 1.4 * min(1.0, (d - start) / gap)
+                dr = (4.2 - 1.6 * k) * s
+                cx, cy = mx + ux * d, my + uy * d
+                stamp(buf, cx, cy, dr * 3, lambda q: op * 0.7 * np.exp(-(q / dr) ** 2 * 1.2), rgb)
+                stamp(buf, cx, cy, dr, lambda q: op * 0.8 * np.exp(-(q / (dr * 0.45)) ** 2),
+                      rgb * 0.3 + WHITE * 0.7)
+                d += gap
+        present(self.hwnd, bx, by, (np.clip(buf, 0, 1) * 255).astype(np.uint8))
 
 
 class Overlay:
