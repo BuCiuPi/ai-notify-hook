@@ -5,7 +5,8 @@ Claude Code hooks POST their JSON to http://127.0.0.1:47821/event
 (see install_hooks.py). The overlay shows one card per session on whichever
 monitor the mouse is on, and follows the mouse across monitors.
 
-Click a card to dismiss it. Right-click any card for Clear all / Quit.
+Click a card to dismiss it. Right-click the tray icon (or a card) for settings.
+Settings are saved to %APPDATA%/FocusPing/settings.json.
 Run with `pythonw focusping.py` (no console window).
 """
 
@@ -21,23 +22,23 @@ import winsound
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# ---- settings -------------------------------------------------------------
+# ---- settings (defaults; the tray menu changes and saves the starred ones) ------
 PORT = 47821
-CORNER = "bottom-right"     # top-left | top-right | bottom-left | bottom-right
+CORNER = "bottom-right"     # *saved: top-left | top-right | bottom-left | bottom-right
 MARGIN = 16                 # px from the screen edge (at 96 DPI)
 CARD_WIDTH = 380            # px (at 96 DPI)
 BODY_CHARS = 160            # how much of the message to show
-REMIND_EVERY = 120          # seconds; re-beep while a "needs you" card is open (0 = off)
-DONE_TTL = 0                # seconds before a "done" card auto-hides (0 = keep until clicked)
-SOUND = True
+REMIND_EVERY = 120          # *saved: seconds; re-beep while a "needs you" card is open (0 = off)
+DONE_TTL = 0                # *saved: seconds before a "done" card auto-hides (0 = keep until clicked)
+SOUND = True                # *saved
 ANIM_MS = 16                # animation frame interval
 SLIDE_IN = 0.35             # seconds
 SLIDE_OUT = 0.22
 PULSE_PERIOD = 1.2          # seconds per glow pulse
 DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" cards pulse until handled
 SHAKE_TIME = 0.5            # wobble length on reminders
-POINTER_TIME = 2.0          # seconds the mouse ring + dotted line point at a new card (0 = off)
-AUTO_EXIT = True            # quit when no Claude Code process is left (a session start relaunches it)
+POINTER_TIME = 2.0          # *saved: seconds the mouse ring + dotted line point at a new card (0 = off)
+AUTO_EXIT = True            # *saved: quit when no Claude Code process is left (a session start relaunches it)
 DEBUG_HOTKEY = (0x11, 0x12, 0x50)  # Ctrl+Alt+P shows a test card (virtual-key codes; () = off)
 
 KINDS = {
@@ -102,6 +103,7 @@ class PROCESSENTRY32W(ctypes.Structure):
 kernel32 = ctypes.windll.kernel32
 kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
 kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
 def claude_running():
@@ -416,6 +418,199 @@ class Pointer:
         present(self.hwnd, bx, by, bw, bh, shapes)
 
 
+# ---- settings file --------------------------------------------------------------
+SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FocusPing", "settings.json")
+SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return
+    for name in SAVED:
+        if name in data:
+            globals()[name] = data[name]
+
+
+def save_settings():
+    os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+    with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+        json.dump({name: globals()[name] for name in SAVED}, f, indent=2)
+
+
+# ---- tray icon ------------------------------------------------------------------
+class GUID(ctypes.Structure):
+    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT), ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
+                ("szTip", ctypes.c_wchar * 128), ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+                ("szInfo", ctypes.c_wchar * 256), ("uVersion", wintypes.UINT),
+                ("szInfoTitle", ctypes.c_wchar * 64), ("dwInfoFlags", wintypes.DWORD),
+                ("guidItem", GUID), ("hBalloonIcon", wintypes.HICON)]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+
+shell32 = ctypes.windll.shell32
+for fn, res, args in [
+    (shell32.Shell_NotifyIconW, wintypes.BOOL, [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]),
+    (user32.DefWindowProcW, ctypes.c_ssize_t, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+    (user32.RegisterClassW, wintypes.ATOM, [ctypes.POINTER(WNDCLASSW)]),
+    (user32.CreateWindowExW, wintypes.HWND, [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                             wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, VP]),
+    (user32.DestroyWindow, wintypes.BOOL, [wintypes.HWND]),
+    (user32.CreatePopupMenu, wintypes.HMENU, []),
+    (user32.AppendMenuW, wintypes.BOOL, [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]),
+    (user32.TrackPopupMenu, ctypes.c_int, [wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, wintypes.HWND, VP]),
+    (user32.DestroyMenu, wintypes.BOOL, [wintypes.HMENU]),
+    (user32.SetForegroundWindow, wintypes.BOOL, [wintypes.HWND]),
+    (user32.PostMessageW, wintypes.BOOL, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+    (user32.RegisterWindowMessageW, wintypes.UINT, [wintypes.LPCWSTR]),
+    (user32.DestroyIcon, wintypes.BOOL, [wintypes.HICON]),
+    (gdiplus.GdipCreateHICONFromBitmap, ctypes.c_int, [VP, PVP]),
+    (gdiplus.GdipGraphicsClear, ctypes.c_int, [VP, ctypes.c_uint32]),
+]:
+    fn.restype, fn.argtypes = res, args
+
+WM_TRAY = 0x8001                 # WM_APP + 1
+WM_TASKBARCREATED = user32.RegisterWindowMessageW("TaskbarCreated")
+MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MFT_RADIOCHECK = 0x1, 0x8, 0x10, 0x800, 0x200
+
+
+def make_icon(color, size):
+    """A ring with a dot in the middle, in `color`, as an HICON."""
+    bmp, g, hicon = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    gdiplus.GdipCreateBitmapFromScan0(size, size, 0, 0x0026200A, None, ctypes.byref(bmp))  # 32bppARGB
+    gdiplus.GdipGetImageGraphicsContext(bmp, ctypes.byref(g))
+    gdiplus.GdipSetSmoothingMode(g, 4)
+    gdiplus.GdipGraphicsClear(g, 0)
+    pen, brush = ctypes.c_void_p(), ctypes.c_void_p()
+    w = size / 8
+    gdiplus.GdipCreatePen1(argb(color, 1), w, 2, ctypes.byref(pen))
+    gdiplus.GdipDrawEllipse(g, pen, w, w, size - 2 * w - 1, size - 2 * w - 1)
+    gdiplus.GdipCreateSolidFill(argb(color, 1), ctypes.byref(brush))
+    c = size * 0.32
+    gdiplus.GdipFillEllipse(g, brush, c, c, size - 2 * c - 1, size - 2 * c - 1)
+    gdiplus.GdipDeletePen(pen)
+    gdiplus.GdipDeleteBrush(brush)
+    gdiplus.GdipDeleteGraphics(g)
+    gdiplus.GdipCreateHICONFromBitmap(bmp, ctypes.byref(hicon))
+    gdiplus.GdipDisposeImage(bmp)
+    return hicon.value
+
+
+class Tray:
+    """The notification-area icon and its right-click menu (native Win32 menu).
+    Tk's message loop dispatches this window's messages, so it all runs on the Tk thread."""
+
+    def __init__(self, app):
+        self.app = app
+        self.icons = {}
+        self.color, self.tip = MUTED, "FocusPing"
+        self.proc = WNDPROC(self.wndproc)  # keep a reference: ctypes callbacks must outlive the window
+        hinst = kernel32.GetModuleHandleW(None)
+        user32.RegisterClassW(ctypes.byref(WNDCLASSW(lpfnWndProc=self.proc, hInstance=hinst,
+                                                     lpszClassName="FocusPingTray")))
+        self.hwnd = user32.CreateWindowExW(0, "FocusPingTray", "FocusPing", 0, 0, 0, 0, 0,
+                                           None, None, hinst, None)
+        self.size = user32.GetSystemMetrics(49)  # SM_CXSMICON, DPI-scaled
+        self.add()
+
+    def data(self):
+        nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
+                              uFlags=0x1 | 0x2 | 0x4, uCallbackMessage=WM_TRAY,  # MESSAGE | ICON | TIP
+                              hIcon=self.icon(self.color))
+        nid.szTip = self.tip[:127]
+        return nid
+
+    def icon(self, color):
+        if color not in self.icons:
+            self.icons[color] = make_icon(color, self.size)
+        return self.icons[color]
+
+    def add(self):
+        shell32.Shell_NotifyIconW(0, ctypes.byref(self.data()))  # NIM_ADD
+
+    def set_state(self, color, tip):
+        if (color, tip) != (self.color, self.tip):
+            self.color, self.tip = color, tip
+            shell32.Shell_NotifyIconW(1, ctypes.byref(self.data()))  # NIM_MODIFY
+
+    def remove(self):
+        if not self.hwnd:
+            return
+        shell32.Shell_NotifyIconW(2, ctypes.byref(self.data()))  # NIM_DELETE
+        for h in self.icons.values():
+            user32.DestroyIcon(h)
+        user32.DestroyWindow(self.hwnd)
+        self.hwnd = None
+
+    def wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == WM_TRAY and (lparam & 0xFFFF) in (0x202, 0x205):  # left or right button up
+            self.app.root.after_idle(self.menu)
+            return 0
+        if msg == WM_TASKBARCREATED:  # Explorer restarted: put the icon back
+            self.add()
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def menu(self):
+        """Show the settings menu at the cursor and run the chosen command."""
+        app, actions = self.app, {}
+
+        def item(menu, label, action=None, checked=False, radio=False, grayed=False):
+            cmd = len(actions) + 1
+            actions[cmd] = action
+            flags = (MF_CHECKED if checked else 0) | (MFT_RADIOCHECK if radio else 0) | (MF_GRAYED if grayed else 0)
+            user32.AppendMenuW(menu, flags, cmd, label)
+
+        def choice(menu, label, name, options):
+            sub = user32.CreatePopupMenu()
+            for text, value in options:
+                item(sub, text, lambda v=value: app.set_setting(name, v), globals()[name] == value, radio=True)
+            user32.AppendMenuW(menu, MF_POPUP, sub, label)
+
+        root = user32.CreatePopupMenu()
+        item(root, self.tip, grayed=True)
+        user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
+        choice(root, "Position", "CORNER", [("Top left", "top-left"), ("Top right", "top-right"),
+                                            ("Bottom left", "bottom-left"), ("Bottom right", "bottom-right")])
+        choice(root, "Remind every", "REMIND_EVERY", [("Off", 0), ("1 min", 60), ("2 min", 120), ("5 min", 300)])
+        choice(root, "Hide Done cards after", "DONE_TTL",
+               [("Never", 0), ("30 s", 30), ("1 min", 60), ("5 min", 300)])
+        item(root, "Sound", lambda: app.set_setting("SOUND", not SOUND), SOUND)
+        item(root, "Point to new cards", lambda: app.set_setting("POINTER_TIME", 0 if POINTER_TIME else 2.0),
+             bool(POINTER_TIME))
+        item(root, "Quit when Claude Code closes", lambda: app.set_setting("AUTO_EXIT", not AUTO_EXIT), AUTO_EXIT)
+        user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
+        item(root, "Test ping\tCtrl+Alt+P", app.demo)
+        item(root, "Clear all", app.clear_all, grayed=not app.cards)
+        user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
+        item(root, "Quit FocusPing", app.quit)
+
+        pt = cursor_pos()
+        user32.SetForegroundWindow(self.hwnd)  # so the menu closes when you click elsewhere
+        cmd = user32.TrackPopupMenu(root, 0x0100 | 0x0020, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD|BOTTOMALIGN
+        user32.PostMessageW(self.hwnd, 0, 0, 0)  # WM_NULL, per the TrackPopupMenu docs
+        user32.DestroyMenu(root)  # destroys the submenus too
+        if actions.get(cmd):
+            actions[cmd]()
+
+
 class Overlay:
     def __init__(self):
         self.cards = {}           # session_id -> dict(kind, project, body, ts, reminded)
@@ -432,11 +627,6 @@ class Overlay:
         self.root.attributes("-transparentcolor", KEY)
         self.stack = tk.Frame(self.root, bg=KEY)
         self.stack.pack(fill="both", expand=True)
-        self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="Test ping", command=self.demo)
-        self.menu.add_command(label="Clear all", command=self.clear_all)
-        self.menu.add_separator()
-        self.menu.add_command(label="Quit FocusPing", command=self.root.destroy)
         self.root.deiconify()
         self.root.update_idletasks()
         self.hwnd = user32.GetParent(self.root.winfo_id())
@@ -447,22 +637,33 @@ class Overlay:
         self.demo_step = 0
         self.hotkey_down = False
         self.pointer = Pointer(self.root, self.scale)
+        self.tray = Tray(self)
         self.sync()
         self.root.after(100, self.poll_events)
         self.root.after(200, self.follow_mouse)
         self.root.after(ANIM_MS, self.animate)
         self.root.after(30_000, self.tick)
         self.no_claude = 0
-        if AUTO_EXIT:
-            self.root.after(10_000, self.check_sessions)
+        self.root.after(10_000, self.check_sessions)
 
     def check_sessions(self):
-        """Quit after two checks in a row (~20 s) find no Claude Code process."""
-        self.no_claude = 0 if claude_running() else self.no_claude + 1
+        """With AUTO_EXIT, quit after two checks in a row (~20 s) find no Claude Code process."""
+        self.no_claude = 0 if not AUTO_EXIT or claude_running() else self.no_claude + 1
         if self.no_claude >= 2:
-            self.root.destroy()
+            self.quit()
             return
         self.root.after(10_000, self.check_sessions)
+
+    def quit(self):
+        self.tray.remove()
+        self.root.destroy()
+
+    def set_setting(self, name, value):
+        globals()[name] = value
+        save_settings()
+        if name == "CORNER":
+            self.slide_dir = -1 if CORNER.endswith("left") else 1
+            self.sync()
 
     def px(self, v):
         return int(v * self.scale)
@@ -572,7 +773,18 @@ class Overlay:
             self.views[sid]["slot"].pack_forget()
         for sid in order:
             self.views[sid]["slot"].pack(pady=(0, self.px(8)))
+        self.update_tray()
         self.place()
+
+    def update_tray(self):
+        """Tray icon takes the colour of the most urgent card; the tooltip counts them."""
+        kinds = {c["kind"] for c in self.cards.values()}
+        top = next((k for k in ("permission", "decision", "waiting", "done") if k in kinds), None)
+        needs = sum(c["kind"] in NEEDS_YOU for c in self.cards.values())
+        n = len(self.cards)
+        tip = "FocusPing: no cards" if not n else \
+            f"FocusPing: {n} card{'s' * (n != 1)}" + (f", {needs} need{'s' * (needs == 1)} you" if needs else "")
+        self.tray.set_state(KINDS[top][0] if top else MUTED, tip)
 
     def build(self, sid, c):
         color, title, _ = KINDS[c["kind"]]
@@ -596,7 +808,7 @@ class Overlay:
         tinted = [inner, head, *head.winfo_children(), *inner.winfo_children()]
         for widget in (card, *tinted):
             widget.bind("<Button-1>", lambda e, s=sid: self.remove(s))
-            widget.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
+            widget.bind("<Button-3>", lambda e: self.tray.menu())
         card.update_idletasks()
         slot.configure(height=card.winfo_reqheight())
         card.place(x=w * self.slide_dir, y=0, width=w)  # off-screen; animate() slides it in
@@ -695,7 +907,12 @@ def main():
     except OSError:
         return  # already running
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    Overlay().root.mainloop()
+    load_settings()
+    app = Overlay()
+    try:
+        app.root.mainloop()
+    finally:
+        app.tray.remove()  # no ghost icon, however we exit
     server.shutdown()
 
 

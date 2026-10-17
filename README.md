@@ -15,8 +15,15 @@ when you click it, or by itself when you send that session a new prompt.
 New cards slide in from the screen edge, and a ring pulses around your mouse with a
 line of solid dots (fading out toward the card)
 pointing to the card for 2 seconds. "Needs" cards glow (pulsing border and tint) until handled,
-and beep + shake + point again every 2 minutes. "Done" cards pulse 3 times, then sit still. Right-click a card for
-**Test ping** / **Clear all** / **Quit**. The overlay never takes focus or shows in the taskbar.
+and beep + shake + point again every 2 minutes. "Done" cards pulse 3 times, then sit still.
+The overlay never takes focus or shows in the taskbar.
+
+**Tray icon:** FocusPing sits in the notification area. The icon takes the colour of the most urgent
+card (red permission, amber decision, blue waiting, green done, grey none) and its tooltip counts them.
+Right-click it (or any card) for settings: position, reminder interval, auto-hide for Done cards,
+sound, pointer cue, quit-with-Claude, plus Test ping / Clear all / Quit. Settings are saved to
+`%APPDATA%\FocusPing\settings.json`. Windows puts new tray icons in the overflow (^) first; drag it
+onto the taskbar to keep it visible.
 
 **Debug:** press **Ctrl+Alt+P** anywhere to show a test card (each press cycles Done → Decision →
 Permission → Waiting), so you can see the animations without a real session.
