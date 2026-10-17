@@ -348,7 +348,7 @@ class Pointer:
         rr, ra = r + ripple * 38 * s, (1 - ripple) ** 1.5 * 0.8 * fade
         stamp(buf, mx, my, rr + 3, lambda d: ra * np.clip(0.8 * s + 0.5 - np.abs(d - rr), 0, 1),
               rgb * 0.6 + WHITE * 0.4)
-        # Dots from the ring to the card, marching toward it and fading out on the way.
+        # Solid dots from the ring to the card, marching toward it; their alpha drops on the way.
         dx, dy = tx - pt.x, ty - pt.y
         dist = math.hypot(dx, dy)
         start = r + 12 * s
@@ -359,11 +359,9 @@ class Pointer:
             while d < dist - 4 * s:
                 k = (d - start) / max(1.0, dist - start)        # 0 at the ring, 1 at the card
                 op = fade * (1 - k) ** 1.4 * min(1.0, (d - start) / gap)
-                dr = (4.2 - 1.6 * k) * s
+                dr = (3.6 - 1.2 * k) * s
                 cx, cy = mx + ux * d, my + uy * d
-                stamp(buf, cx, cy, dr * 3, lambda q: op * 0.7 * np.exp(-(q / dr) ** 2 * 1.2), rgb)
-                stamp(buf, cx, cy, dr, lambda q: op * 0.8 * np.exp(-(q / (dr * 0.45)) ** 2),
-                      rgb * 0.3 + WHITE * 0.7)
+                stamp(buf, cx, cy, dr + 2, lambda q: op * np.clip(dr + 0.5 - q, 0, 1), rgb)
                 d += gap
         present(self.hwnd, bx, by, (np.clip(buf, 0, 1) * 255).astype(np.uint8))
 
