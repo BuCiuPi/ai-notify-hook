@@ -23,12 +23,12 @@ Permission → Waiting), so you can see the animations without a real session.
 
 ## Setup
 
-Needs Python 3 (with tkinter, the standard installer has it), `numpy` (`pip install numpy`) and
-`curl` (built into Windows 10+).
+Needs Python 3 (with tkinter, the standard installer has it) and `curl` (built into Windows 10+).
+No pip packages.
 
 ```sh
 python install_hooks.py          # adds the hooks to ~/.claude/settings.json (backup: settings.json.focusping.bak)
-pythonw focusping.py             # start the overlay (no console)
+pythonw focusping.py             # start it now (later, a Claude session start launches it)
 python test_ping.py              # send 3 sample cards
 ```
 
@@ -36,8 +36,13 @@ Already-running Claude Code sessions pick up the new hooks after a restart (or `
 
 Remove the hooks: `python install_hooks.py --uninstall`.
 
-**Start with Windows:** press `Win+R`, type `shell:startup`, and put a shortcut there to
-`pythonw.exe "F:\UnityProjects\FocusPing\focusping.py"`.
+**Runs only while Claude Code does:** a `SessionStart` hook launches FocusPing if it isn't
+running, and it quits by itself ~20 s after the last Claude Code process (`claude.exe`, not the
+desktop app) is gone. Turn that off with `AUTO_EXIT = False`.
+
+**Memory:** ~20 MB private. `python profile_mem.py` measures it idle, with 12 cards, and during
+the pointer cue. The pointer is drawn with GDI+ into a per-pixel-alpha window; nothing is kept
+between frames.
 
 ## How it works
 
