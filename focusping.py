@@ -11,6 +11,7 @@ Run with `pythonw focusping.py` (no console window).
 
 import ctypes
 import json
+import math
 import os
 import queue
 import threading
@@ -29,6 +30,12 @@ BODY_CHARS = 160            # how much of the message to show
 REMIND_EVERY = 120          # seconds; re-beep while a "needs you" card is open (0 = off)
 DONE_TTL = 0                # seconds before a "done" card auto-hides (0 = keep until clicked)
 SOUND = True
+ANIM_MS = 16                # animation frame interval
+SLIDE_IN = 0.35             # seconds
+SLIDE_OUT = 0.22
+PULSE_PERIOD = 1.2          # seconds per glow pulse
+DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" cards pulse until handled
+SHAKE_TIME = 0.5            # wobble length on reminders
 
 KINDS = {
     #  kind        stripe     title             beep
@@ -42,6 +49,7 @@ NEEDS_YOU = {"decision", "permission", "waiting"}
 BG = "#1c2128"
 FG = "#e6edf3"
 MUTED = "#8b949e"
+BORDER = "#30363d"
 KEY = "#010203"             # transparent key colour for the window background
 
 # ---- Win32 ------------------------------------------------------------------
@@ -166,13 +174,27 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---- overlay ------------------------------------------------------------------
+def blend(a, b, t):
+    """Mix hex colour a toward b by t (0..1)."""
+    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(ca, cb))
+
+
+def ease_out(t):
+    return 1 - (1 - t) ** 3
+
+
 class Overlay:
     def __init__(self):
         self.cards = {}           # session_id -> dict(kind, project, body, ts, reminded)
+        self.views = {}           # session_id -> widgets + animation state
         self.monitor = None
         self.root = tk.Tk()
         self.root.withdraw()
         self.scale = self.root.winfo_fpixels("1i") / 96.0
+        self.width = self.px(CARD_WIDTH)
+        self.slide_dir = -1 if CORNER.endswith("left") else 1  # cards enter from the near edge
         self.root.overrideredirect(True)
         self.root.configure(bg=KEY)
         self.root.attributes("-topmost", True)
@@ -189,9 +211,10 @@ class Overlay:
         style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
         user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                                  style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
-        self.render()
+        self.sync()
         self.root.after(100, self.poll_events)
         self.root.after(200, self.follow_mouse)
+        self.root.after(ANIM_MS, self.animate)
         self.root.after(30_000, self.tick)
 
     def px(self, v):
@@ -203,7 +226,7 @@ class Overlay:
         while not events.empty():
             changed |= self.handle(events.get())
         if changed:
-            self.render()
+            self.sync()
         self.root.after(100, self.poll_events)
 
     def handle(self, ev):
@@ -212,7 +235,8 @@ class Overlay:
         if result is None:
             return False
         if result == "clear":
-            return self.cards.pop(sid, None) is not None
+            self.remove(sid)
+            return False
         kind, body = result
         old = self.cards.get(sid)
         # The idle "waiting for input" ping after a finished turn adds nothing.
@@ -230,74 +254,141 @@ class Overlay:
         if SOUND:
             threading.Thread(target=winsound.MessageBeep, args=(KINDS[kind][2],), daemon=True).start()
 
-    def dismiss(self, sid):
-        self.cards.pop(sid, None)
-        self.render()
+    def remove(self, sid):
+        """Slide a card out; it is dropped when the animation ends."""
+        view = self.views.get(sid)
+        if view and not view["leave"]:
+            view["leave"] = time.time()
+        elif not view:
+            self.cards.pop(sid, None)
 
     def clear_all(self):
-        self.cards.clear()
-        self.render()
+        for sid in list(self.cards):
+            self.remove(sid)
 
     def tick(self):
         now = time.time()
         if DONE_TTL:
-            for sid in [s for s, c in self.cards.items()
-                        if c["kind"] == "done" and now - c["ts"] > DONE_TTL]:
-                del self.cards[sid]
+            for sid, c in list(self.cards.items()):
+                if c["kind"] == "done" and now - c["ts"] > DONE_TTL:
+                    self.remove(sid)
         if REMIND_EVERY:
-            for c in self.cards.values():
+            for sid, c in self.cards.items():
                 if c["kind"] in NEEDS_YOU and now - c["reminded"] >= REMIND_EVERY:
                     c["reminded"] = now
                     self.beep(c["kind"])
-        self.render()
+                    if sid in self.views:
+                        self.views[sid]["shake"] = now
+        for sid, v in self.views.items():
+            v["ago"].configure(text=ago(self.cards[sid]["ts"]))
         self.root.after(30_000, self.tick)
 
-    # -- drawing
-    def render(self):
-        for w in self.stack.winfo_children():
-            w.destroy()
-        order = list(self.cards.items())  # oldest first
+    # -- widgets
+    def sync(self):
+        """Make the views match self.cards: drop old, build new, restack, resize."""
+        for sid in [s for s in self.views if s not in self.cards]:
+            self.views.pop(sid)["slot"].destroy()
+        for sid, c in self.cards.items():
+            v = self.views.get(sid)
+            if v is None or v["ts"] != c["ts"]:
+                if v:
+                    v["slot"].destroy()
+                self.views[sid] = self.build(sid, c)
+        order = list(self.cards)  # oldest first
         if CORNER.startswith("top"):
             order.reverse()  # newest card sits nearest the screen edge
-        for sid, c in order:
-            self.draw_card(sid, c)
+        for sid in order:
+            self.views[sid]["slot"].pack_forget()
+        for sid in order:
+            self.views[sid]["slot"].pack(pady=(0, self.px(8)))
         self.place()
 
-    def draw_card(self, sid, c):
-        stripe, title, _ = KINDS[c["kind"]]
-        card = tk.Frame(self.stack, bg=BG, highlightthickness=1, highlightbackground="#30363d",
-                        width=self.px(CARD_WIDTH), cursor="hand2")
-        card.pack(fill="x", pady=(0, self.px(8)))
-        tk.Frame(card, bg=stripe, width=self.px(5)).pack(side="left", fill="y")
+    def build(self, sid, c):
+        color, title, _ = KINDS[c["kind"]]
+        w = self.width
+        slot = tk.Frame(self.stack, bg=KEY, width=w)
+        card = tk.Frame(slot, bg=BG, highlightthickness=self.px(2), highlightbackground=BORDER,
+                        cursor="hand2")
+        stripe = tk.Frame(card, bg=color, width=self.px(5))
+        stripe.pack(side="left", fill="y")
         inner = tk.Frame(card, bg=BG, padx=self.px(10), pady=self.px(8))
         inner.pack(side="left", fill="both", expand=True)
         head = tk.Frame(inner, bg=BG)
         head.pack(fill="x")
-        tk.Label(head, text=title, bg=BG, fg=stripe, font=("Segoe UI", 10, "bold")).pack(side="left")
+        tk.Label(head, text=title, bg=BG, fg=color, font=("Segoe UI", 10, "bold")).pack(side="left")
         tk.Label(head, text=f"  {c['project']} · {c['short']}", bg=BG, fg=FG,
                  font=("Segoe UI", 10)).pack(side="left")
-        tk.Label(head, text=ago(c["ts"]), bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(side="right")
+        ago_lbl = tk.Label(head, text=ago(c["ts"]), bg=BG, fg=MUTED, font=("Segoe UI", 9))
+        ago_lbl.pack(side="right")
         tk.Label(inner, text=c["body"], bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
-                 anchor="w", wraplength=self.px(CARD_WIDTH - 40)).pack(fill="x", pady=(self.px(2), 0))
-        for w in (card, inner, head, *head.winfo_children(), *inner.winfo_children()):
-            w.bind("<Button-1>", lambda e, s=sid: self.dismiss(s))
-            w.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
+                 anchor="w", wraplength=w - self.px(40)).pack(fill="x", pady=(self.px(2), 0))
+        tinted = [inner, head, *head.winfo_children(), *inner.winfo_children()]
+        for widget in (card, *tinted):
+            widget.bind("<Button-1>", lambda e, s=sid: self.remove(s))
+            widget.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
+        card.update_idletasks()
+        slot.configure(height=card.winfo_reqheight())
+        card.place(x=w * self.slide_dir, y=0, width=w)  # off-screen; animate() slides it in
+        return dict(slot=slot, card=card, stripe=stripe, tinted=tinted, ago=ago_lbl, color=color,
+                    ts=c["ts"], born=time.time(), leave=0.0, shake=0.0, x=None, look=None)
 
     def place(self):
         _, (left, top, right, bottom) = monitor_under_mouse()
-        if not self.cards:
+        if not self.views:
             self.root.attributes("-alpha", 0.0)
             self.root.geometry(f"1x1+{left}+{top}")
             return
         self.root.attributes("-alpha", 0.97)
         self.root.update_idletasks()
-        w = self.px(CARD_WIDTH)
+        w = self.width
         h = self.stack.winfo_reqheight()
         m = self.px(MARGIN)
         x = left + m if CORNER.endswith("left") else right - w - m
         y = top + m if CORNER.startswith("top") else bottom - h - m
         self.root.geometry(f"{w}x{h}+{x}+{y}")
         self.root.attributes("-topmost", True)
+
+    # -- animation
+    def animate(self):
+        now = time.time()
+        gone = []
+        for sid, v in self.views.items():
+            kind = self.cards[sid]["kind"]
+            # Slide in, or out when leaving.
+            if v["leave"]:
+                p = min(1.0, (now - v["leave"]) / SLIDE_OUT)
+                off = ease_out(p) * self.width
+                if p >= 1:
+                    gone.append(sid)
+            else:
+                off = (1 - ease_out(min(1.0, (now - v["born"]) / SLIDE_IN))) * self.width
+            # Shake on reminders: a decaying wobble.
+            s = now - v["shake"]
+            if s < SHAKE_TIME:
+                off += math.sin(s * 55) * self.px(10) * (1 - s / SHAKE_TIME)
+            x = int(off * self.slide_dir)
+            if x != v["x"]:
+                v["x"] = x
+                v["card"].place_configure(x=x)
+            # Pulse: "needs you" cards glow until handled; "done" cards pulse a few times.
+            age = now - v["born"]
+            if kind in NEEDS_YOU or age < DONE_PULSES * PULSE_PERIOD:
+                t = (1 - math.cos(2 * math.pi * age / PULSE_PERIOD)) / 2
+            else:
+                t = 0.0
+            look = round(t, 2)
+            if look != v["look"]:
+                v["look"] = look
+                v["card"].configure(highlightbackground=blend(BORDER, v["color"], t))
+                v["stripe"].configure(bg=blend(blend(v["color"], BG, 0.5), v["color"], t))
+                tint = blend(BG, v["color"], 0.14 * t)
+                for widget in v["tinted"]:
+                    widget.configure(bg=tint)
+        if gone:
+            for sid in gone:
+                self.cards.pop(sid, None)
+            self.sync()
+        self.root.after(ANIM_MS, self.animate)
 
     def follow_mouse(self):
         hmon, _ = monitor_under_mouse()
