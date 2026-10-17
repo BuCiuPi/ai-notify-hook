@@ -36,6 +36,7 @@ SLIDE_OUT = 0.22
 PULSE_PERIOD = 1.2          # seconds per glow pulse
 DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" cards pulse until handled
 SHAKE_TIME = 0.5            # wobble length on reminders
+POINTER_TIME = 2.0          # seconds the mouse ring + dotted line point at a new card (0 = off)
 
 KINDS = {
     #  kind        stripe     title             beep
@@ -74,22 +75,33 @@ user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
 
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020   # click-through
+WS_EX_LAYERED = 0x00080000
+HWND_TOPMOST = wintypes.HWND(-1)
+SWP_NOACTIVATE = 0x0010
 
 
-def monitor_under_mouse():
-    """Return (handle, work-area rect) of the monitor the cursor is on."""
+def cursor_pos():
     pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
-    hmon = user32.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+    return pt
+
+
+def monitor_under_mouse(full=False):
+    """Return (handle, rect) of the monitor the cursor is on: its work area,
+    or with full=True the whole monitor."""
+    hmon = user32.MonitorFromPoint(cursor_pos(), 2)  # MONITOR_DEFAULTTONEAREST
     info = MONITORINFO()
     info.cbSize = ctypes.sizeof(MONITORINFO)
     user32.GetMonitorInfoW(hmon, ctypes.byref(info))
-    r = info.rcWork
+    r = info.rcMonitor if full else info.rcWork
     return hmon, (r.left, r.top, r.right, r.bottom)
 
 
@@ -185,6 +197,109 @@ def ease_out(t):
     return 1 - (1 - t) ** 3
 
 
+def move_window(hwnd, x, y, w, h):
+    """Place a window with Win32: Tk's own geometry calls don't reliably move
+    an override-redirect window once a second one exists."""
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE)
+
+
+class Pointer:
+    """A click-through canvas over the mouse's monitor: a pulsing ring around
+    the cursor and a marching dotted line from it to the new card. It tracks
+    the mouse live and goes invisible when the cue ends."""
+
+    def __init__(self, root, scale):
+        self.s = scale
+        self.cue = None           # dict(rect_fn, color, t0)
+        self.monitor = None
+        self.origin = (0, 0)
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg=KEY)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-transparentcolor", KEY)
+        self.win.attributes("-alpha", 0.0)
+        self.canvas = tk.Canvas(self.win, bg=KEY, highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.win.update_idletasks()
+        self.hwnd = user32.GetParent(self.win.winfo_id())
+        style = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                                 | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT)
+        move_window(self.hwnd, 0, 0, 1, 1)
+
+    def show(self, rect_fn, color):
+        """rect_fn() -> the card's screen rect (x0, y0, x1, y1), or None once it's gone."""
+        if POINTER_TIME:
+            self.cue = dict(rect_fn=rect_fn, color=color, t0=time.time())
+
+    def hide(self):
+        self.cue = None
+        self.monitor = None
+        self.canvas.delete("all")
+        self.win.attributes("-alpha", 0.0)
+        move_window(self.hwnd, 0, 0, 1, 1)
+
+    def step(self, now):
+        if not self.cue:
+            return
+        age = now - self.cue["t0"]
+        rect = self.cue["rect_fn"]()
+        if age > POINTER_TIME or rect is None:
+            self.hide()
+            return
+        hmon, (left, top, right, bottom) = monitor_under_mouse(full=True)
+        if hmon != self.monitor:
+            self.monitor = hmon
+            self.origin = (left, top)
+            self.win.geometry(f"{right - left}x{bottom - top}")
+            self.win.update_idletasks()
+            move_window(self.hwnd, left, top, right - left, bottom - top)
+            self.win.attributes("-alpha", 1.0)
+        ox, oy = self.origin
+        pt = cursor_pos()
+        mx, my = pt.x - ox, pt.y - oy
+        x0, y0, x1, y1 = rect
+        tx = min(max(mx, x0), x1) - ox   # nearest point on the card
+        ty = min(max(my, y0), y1) - oy
+        color = self.cue["color"]
+        s = self.s
+        # Shrink everything away over the last 0.3 s.
+        fade = min(1.0, (POINTER_TIME - age) / 0.3)
+        c = self.canvas
+        c.delete("all")
+        # Ring: a steady ring plus a ripple that keeps expanding out of it.
+        r = (24 + 3 * math.sin(age * 10)) * s * fade
+        c.create_oval(mx - r, my - r, mx + r, my + r, outline=color, width=max(1, int(3 * s * fade)))
+        ripple = (age % 0.7) / 0.7
+        rr = r + ripple * 30 * s
+        c.create_oval(mx - rr, my - rr, mx + rr, my + rr,
+                      outline=blend(color, "#ffffff", 0.3), width=max(1, int(2 * s * (1 - ripple) * fade)))
+        # Dotted line from the ring to the card, dots marching toward the card.
+        dx, dy = tx - mx, ty - my
+        dist = math.hypot(dx, dy)
+        start = r + 10 * s
+        if dist <= start:
+            return
+        ux, uy = dx / dist, dy / dist
+        gap = 16 * s
+        d = start + (age * 90 * s) % gap
+        while d < dist - 4 * s:
+            k = (d - start) / max(1.0, dist - start)       # 0 near the mouse, 1 at the card
+            dot = (3.2 - 1.4 * k) * s * fade
+            px_, py_ = mx + ux * d, my + uy * d
+            c.create_oval(px_ - dot, py_ - dot, px_ + dot, py_ + dot, outline="",
+                          fill=blend(blend(color, "#ffffff", 0.35), color, k))
+            d += gap
+        # Arrowhead just outside the ring, pointing at the card.
+        a = start - 4 * s
+        hx, hy = mx + ux * (a + 10 * s), my + uy * (a + 10 * s)
+        bx, by = mx + ux * a, my + uy * a
+        w = 6 * s * fade
+        c.create_polygon(hx, hy, bx - uy * w, by + ux * w, bx + uy * w, by - ux * w,
+                         fill=color, outline="")
+
+
 class Overlay:
     def __init__(self):
         self.cards = {}           # session_id -> dict(kind, project, body, ts, reminded)
@@ -207,10 +322,12 @@ class Overlay:
         self.menu.add_command(label="Quit FocusPing", command=self.root.destroy)
         self.root.deiconify()
         self.root.update_idletasks()
-        hwnd = user32.GetParent(self.root.winfo_id())
-        style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+        self.hwnd = user32.GetParent(self.root.winfo_id())
+        style = user32.GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE,
                                  style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
+        self.pos = (0, 0)
+        self.pointer = Pointer(self.root, self.scale)
         self.sync()
         self.root.after(100, self.poll_events)
         self.root.after(200, self.follow_mouse)
@@ -222,12 +339,29 @@ class Overlay:
 
     # -- events
     def poll_events(self):
-        changed = False
+        new = []
         while not events.empty():
-            changed |= self.handle(events.get())
-        if changed:
+            ev = events.get()
+            if self.handle(ev):
+                new.append(ev.get("session_id") or "unknown")
+        if new:
             self.sync()
+            for sid in new:
+                self.point_to(sid)
         self.root.after(100, self.poll_events)
+
+    def point_to(self, sid):
+        """Ring the mouse and draw a dotted line from it to this session's card."""
+        if sid in self.views:
+            self.pointer.show(lambda: self.card_rect(sid), self.views[sid]["color"])
+
+    def card_rect(self, sid):
+        v = self.views.get(sid)
+        if not v or v["leave"]:
+            return None
+        x, y = self.pos
+        top = y + v["slot"].winfo_y()
+        return x, top, x + self.width, top + v["slot"].winfo_height()
 
     def handle(self, ev):
         sid = ev.get("session_id") or "unknown"
@@ -279,6 +413,7 @@ class Overlay:
                     self.beep(c["kind"])
                     if sid in self.views:
                         self.views[sid]["shake"] = now
+                        self.point_to(sid)
         for sid, v in self.views.items():
             v["ago"].configure(text=ago(self.cards[sid]["ts"]))
         self.root.after(30_000, self.tick)
@@ -336,7 +471,9 @@ class Overlay:
         _, (left, top, right, bottom) = monitor_under_mouse()
         if not self.views:
             self.root.attributes("-alpha", 0.0)
-            self.root.geometry(f"1x1+{left}+{top}")
+            self.root.geometry("1x1")
+            self.root.update_idletasks()
+            move_window(self.hwnd, left, top, 1, 1)
             return
         self.root.attributes("-alpha", 0.97)
         self.root.update_idletasks()
@@ -345,12 +482,15 @@ class Overlay:
         m = self.px(MARGIN)
         x = left + m if CORNER.endswith("left") else right - w - m
         y = top + m if CORNER.startswith("top") else bottom - h - m
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.attributes("-topmost", True)
+        self.pos = (x, y)
+        self.root.geometry(f"{w}x{h}")
+        self.root.update_idletasks()
+        move_window(self.hwnd, x, y, w, h)
 
     # -- animation
     def animate(self):
         now = time.time()
+        self.pointer.step(now)
         gone = []
         for sid, v in self.views.items():
             kind = self.cards[sid]["kind"]

@@ -12,8 +12,9 @@ needs you. It shows on **whichever monitor your mouse is on** and follows it.
 
 One card per session (project folder + first 4 chars of the session id). A card clears
 when you click it, or by itself when you send that session a new prompt.
-New cards slide in from the screen edge. "Needs" cards glow (pulsing border and tint) until handled,
-and beep + shake again every 2 minutes. "Done" cards pulse 3 times, then sit still. Right-click a card for
+New cards slide in from the screen edge, and a ring pulses around your mouse with a dotted line
+pointing to the card for 2 seconds. "Needs" cards glow (pulsing border and tint) until handled,
+and beep + shake + point again every 2 minutes. "Done" cards pulse 3 times, then sit still. Right-click a card for
 **Clear all** / **Quit**. The overlay never takes focus or shows in the taskbar.
 
 ## Setup
