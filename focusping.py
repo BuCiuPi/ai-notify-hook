@@ -137,6 +137,7 @@ WS_EX_TRANSPARENT = 0x00000020   # click-through
 WS_EX_LAYERED = 0x00080000
 HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOACTIVATE = 0x0010
+SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -464,6 +465,8 @@ class Pointer:
                 op = fade * (1 - k) ** 1.4 * min(1.0, (d - start) / gap)
                 shapes.append(("dot", mx + ux * d, my + uy * d, (3.6 - 1.2 * k) * s, argb(color, op)))
                 d += gap
+        # Another always-on-top app activated since last time sits above us; take the top back.
+        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         present(self.hwnd, bx, by, bw, bh, shapes)
 
 
