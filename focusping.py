@@ -37,6 +37,7 @@ PULSE_PERIOD = 1.2          # seconds per glow pulse
 DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" cards pulse until handled
 SHAKE_TIME = 0.5            # wobble length on reminders
 POINTER_TIME = 2.0          # seconds the mouse ring + dotted line point at a new card (0 = off)
+DEBUG_HOTKEY = (0x11, 0x12, 0x50)  # Ctrl+Alt+P shows a test card (virtual-key codes; () = off)
 
 KINDS = {
     #  kind        stripe     title             beep
@@ -75,6 +76,7 @@ user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wintypes.UINT]
 
@@ -159,6 +161,18 @@ def to_card(ev):
         if tool == "ExitPlanMode":
             return "decision", "Plan ready for your approval."
     return None
+
+
+DEMO_EVENTS = [
+    {"hook_event_name": "Stop", "session_id": "demo-done",
+     "last_assistant_message": "Test: the session finished its task."},
+    {"hook_event_name": "PreToolUse", "session_id": "demo-decision", "tool_name": "AskUserQuestion",
+     "tool_input": {"questions": [{"question": "Test: which option do you pick?"}]}},
+    {"hook_event_name": "Notification", "session_id": "demo-permission",
+     "message": "Test: Claude needs your permission to use Bash", "notification_type": "permission_prompt"},
+    {"hook_event_name": "Notification", "session_id": "demo-waiting",
+     "message": "Test: Claude is waiting for your input", "notification_type": "idle_prompt"},
+]
 
 
 # ---- HTTP listener ------------------------------------------------------------
@@ -317,6 +331,7 @@ class Overlay:
         self.stack = tk.Frame(self.root, bg=KEY)
         self.stack.pack(fill="both", expand=True)
         self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="Test ping", command=self.demo)
         self.menu.add_command(label="Clear all", command=self.clear_all)
         self.menu.add_separator()
         self.menu.add_command(label="Quit FocusPing", command=self.root.destroy)
@@ -327,6 +342,8 @@ class Overlay:
         user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE,
                                  style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST)
         self.pos = (0, 0)
+        self.demo_step = 0
+        self.hotkey_down = False
         self.pointer = Pointer(self.root, self.scale)
         self.sync()
         self.root.after(100, self.poll_events)
@@ -349,6 +366,12 @@ class Overlay:
             for sid in new:
                 self.point_to(sid)
         self.root.after(100, self.poll_events)
+
+    def demo(self):
+        """Debug: queue a fake hook event, cycling through the card kinds."""
+        ev = DEMO_EVENTS[self.demo_step % len(DEMO_EVENTS)]
+        self.demo_step += 1
+        events.put(dict(ev, cwd="FocusPing test"))
 
     def point_to(self, sid):
         """Ring the mouse and draw a dotted line from it to this session's card."""
@@ -491,6 +514,11 @@ class Overlay:
     def animate(self):
         now = time.time()
         self.pointer.step(now)
+        if DEBUG_HOTKEY:
+            down = all(user32.GetAsyncKeyState(vk) & 0x8000 for vk in DEBUG_HOTKEY)
+            if down and not self.hotkey_down:
+                self.demo()
+            self.hotkey_down = down
         gone = []
         for sid, v in self.views.items():
             kind = self.cards[sid]["kind"]
