@@ -10,8 +10,12 @@ needs you. It shows on **whichever monitor your mouse is on** and follows it.
 | 🔴 Needs permission | a session is waiting on a permission prompt |
 | 🔵 Waiting for you | a session has been idle waiting for input |
 
-One card per session (project folder + first 4 chars of the session id). A card clears
-when you click it, or by itself when you send that session a new prompt.
+One card per session (project folder + first 4 chars of the session id).
+
+**Click a card** to jump to that session's window (restored if minimised); the card clears.
+FocusPing learns each session's window when you submit a prompt there (the window you typed in);
+before that, it picks the first window whose title has the project name. **✕** dismisses a card
+without switching. A card also clears by itself when you send that session a new prompt.
 New cards slide in from the screen edge, and a ring pulses around your mouse with a
 line of solid dots (fading out toward the card)
 pointing to the card for 2 seconds. "Needs" cards glow (pulsing border and tint) until handled,

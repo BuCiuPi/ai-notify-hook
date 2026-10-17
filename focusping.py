@@ -5,7 +5,7 @@ Claude Code hooks POST their JSON to http://127.0.0.1:47821/event
 (see install_hooks.py). The overlay shows one card per session on whichever
 monitor the mouse is on, and follows the mouse across monitors.
 
-Click a card to dismiss it. Right-click the tray icon (or a card) for settings.
+Click a card to jump to its session window (x just dismisses). Right-click the tray icon (or a card) for settings.
 Settings are saved to %APPDATA%/FocusPing/settings.json.
 Run with `pythonw focusping.py` (no console window).
 """
@@ -73,6 +73,53 @@ user32.MonitorFromPoint.restype = wintypes.HMONITOR
 user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
 user32.GetParent.restype = wintypes.HWND
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+
+
+def own_window(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def find_window(project):
+    """First visible top-level window (not ours) whose title names the project folder."""
+    found = []
+    title = ctypes.create_unicode_buffer(512)
+
+    def check(hwnd, _):
+        if not own_window(hwnd) and user32.IsWindowVisible(hwnd):
+            user32.GetWindowTextW(hwnd, title, 512)
+            if project.lower() in title.value.lower():
+                found.append(hwnd)
+                return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(check), 0)
+    return found[0] if found else None
+
+
+def focus_window(hwnd):
+    """Restore and raise a window. Attaching to the current foreground thread's input
+    lifts Windows' foreground lock without sending any keys."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    fg_thread = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    me = kernel32.GetCurrentThreadId()
+    attached = fg_thread and fg_thread != me and user32.AttachThreadInput(me, fg_thread, True)
+    user32.SetForegroundWindow(hwnd)
+    user32.BringWindowToTop(hwnd)
+    if attached:
+        user32.AttachThreadInput(me, fg_thread, False)
 user32.GetParent.argtypes = [wintypes.HWND]
 user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -220,7 +267,9 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
         try:
-            events.put(json.loads(raw.decode("utf-8", "replace") or "{}"))
+            ev = json.loads(raw.decode("utf-8", "replace") or "{}")
+            ev["_hwnd"] = user32.GetForegroundWindow()  # read now, while the hook is firing
+            events.put(ev)
             self.send_response(204)
         except ValueError:
             self.send_response(400)
@@ -614,8 +663,10 @@ class Tray:
 class Overlay:
     def __init__(self):
         self.cards = {}           # session_id -> dict(kind, project, body, ts, reminded)
+        self.windows = {}         # session_id -> HWND it was last prompted from
         self.views = {}           # session_id -> widgets + animation state
         self.monitor = None
+        prev_focus = user32.GetForegroundWindow()
         self.root = tk.Tk()
         self.root.withdraw()
         self.scale = self.root.winfo_fpixels("1i") / 96.0
@@ -638,6 +689,8 @@ class Overlay:
         self.hotkey_down = False
         self.pointer = Pointer(self.root, self.scale)
         self.tray = Tray(self)
+        if prev_focus and user32.GetForegroundWindow() != prev_focus:
+            focus_window(prev_focus)  # creating Tk windows grabs focus; hand it straight back
         self.sync()
         self.root.after(100, self.poll_events)
         self.root.after(200, self.follow_mouse)
@@ -700,8 +753,23 @@ class Overlay:
         top = y + v["slot"].winfo_y()
         return x, top, x + self.width, top + v["slot"].winfo_height()
 
+    def open_session(self, sid):
+        """Bring the session's window to the front, then dismiss its card."""
+        hwnd = self.windows.get(sid)
+        if not (hwnd and user32.IsWindow(hwnd)):
+            hwnd = find_window(self.cards[sid]["project"]) if sid in self.cards else None
+        if hwnd:
+            focus_window(hwnd)
+        self.remove(sid)
+
     def handle(self, ev):
         sid = ev.get("session_id") or "unknown"
+        name = ev.get("hook_event_name")
+        # You just typed into this session, so the foreground window is its window.
+        if name in ("UserPromptSubmit", "SessionStart") and ev.get("_hwnd") and not own_window(ev["_hwnd"]):
+            self.windows[sid] = ev["_hwnd"]
+        elif name == "SessionEnd":
+            self.windows.pop(sid, None)
         result = to_card(ev)
         if result is None:
             return False
@@ -801,14 +869,19 @@ class Overlay:
         tk.Label(head, text=title, bg=BG, fg=color, font=("Segoe UI", 10, "bold")).pack(side="left")
         tk.Label(head, text=f"  {c['project']} · {c['short']}", bg=BG, fg=FG,
                  font=("Segoe UI", 10)).pack(side="left")
+        close = tk.Label(head, text="✕", bg=BG, fg=MUTED, font=("Segoe UI", 9), padx=self.px(4))
+        close.pack(side="right")
         ago_lbl = tk.Label(head, text=ago(c["ts"]), bg=BG, fg=MUTED, font=("Segoe UI", 9))
         ago_lbl.pack(side="right")
         tk.Label(inner, text=c["body"], bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
                  anchor="w", wraplength=w - self.px(40)).pack(fill="x", pady=(self.px(2), 0))
         tinted = [inner, head, *head.winfo_children(), *inner.winfo_children()]
         for widget in (card, *tinted):
-            widget.bind("<Button-1>", lambda e, s=sid: self.remove(s))
+            widget.bind("<Button-1>", lambda e, s=sid: self.open_session(s))
             widget.bind("<Button-3>", lambda e: self.tray.menu())
+        close.bind("<Button-1>", lambda e, s=sid: self.remove(s))  # dismiss without switching
+        close.bind("<Enter>", lambda e: close.configure(fg=FG))
+        close.bind("<Leave>", lambda e: close.configure(fg=MUTED))
         card.update_idletasks()
         slot.configure(height=card.winfo_reqheight())
         card.place(x=w * self.slide_dir, y=0, width=w)  # off-screen; animate() slides it in

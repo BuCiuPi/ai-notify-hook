@@ -26,6 +26,7 @@ EVENTS = {
     "Notification": None,
     "UserPromptSubmit": None,
     "SessionEnd": None,
+    "SessionStart": None,         # records the session's window (you just opened it)
     "PreToolUse": "AskUserQuestion|ExitPlanMode",
 }
 
