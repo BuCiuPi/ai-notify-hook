@@ -14,6 +14,13 @@ URL = "http://127.0.0.1:47821/event"
 # when the overlay isn't running.
 COMMAND = f"curl -s -m 2 -H 'Content-Type: application/json' --data-binary @- {URL} >/dev/null 2>&1 || true"
 
+# On session start: launch the overlay unless it's already listening. It quits by
+# itself once no Claude Code process is left.
+PYTHONW = pathlib.Path(sys.executable).with_name("pythonw.exe").as_posix()
+SCRIPT = (pathlib.Path(__file__).resolve().parent / "focusping.py").as_posix()
+LAUNCH = (f"curl -s -m 1 http://127.0.0.1:47821/ >/dev/null 2>&1 || "
+          f"(\"{PYTHONW}\" \"{SCRIPT}\" >/dev/null 2>&1 &)")
+
 EVENTS = {
     "Stop": None,
     "Notification": None,
@@ -31,7 +38,7 @@ hooks = settings.setdefault("hooks", {})
 # Drop any previous FocusPing entries so the script is idempotent.
 for event in list(hooks):
     hooks[event] = [g for g in hooks[event]
-                    if not any(URL in h.get("command", "") for h in g.get("hooks", []))]
+                    if not any("127.0.0.1:47821" in h.get("command", "") for h in g.get("hooks", []))]
     if not hooks[event]:
         del hooks[event]
 
@@ -41,6 +48,8 @@ if "--uninstall" not in sys.argv:
         if matcher:
             group = {"matcher": matcher, **group}
         hooks.setdefault(event, []).append(group)
+    hooks.setdefault("SessionStart", []).append(
+        {"hooks": [{"type": "command", "command": LAUNCH, "timeout": 5}]})
 
 if not hooks:
     del settings["hooks"]

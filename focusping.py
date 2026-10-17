@@ -19,9 +19,7 @@ import time
 import tkinter as tk
 import winsound
 from ctypes import wintypes
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-import numpy as np
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # ---- settings -------------------------------------------------------------
 PORT = 47821
@@ -39,6 +37,7 @@ PULSE_PERIOD = 1.2          # seconds per glow pulse
 DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" cards pulse until handled
 SHAKE_TIME = 0.5            # wobble length on reminders
 POINTER_TIME = 2.0          # seconds the mouse ring + dotted line point at a new card (0 = off)
+AUTO_EXIT = True            # quit when no Claude Code process is left (a session start relaunches it)
 DEBUG_HOTKEY = (0x11, 0x12, 0x50)  # Ctrl+Alt+P shows a test card (virtual-key codes; () = off)
 
 KINDS = {
@@ -90,6 +89,39 @@ WS_EX_TRANSPARENT = 0x00000020   # click-through
 WS_EX_LAYERED = 0x00080000
 HWND_TOPMOST = wintypes.HWND(-1)
 SWP_NOACTIVATE = 0x0010
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+
+kernel32 = ctypes.windll.kernel32
+kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+kernel32.OpenProcess.restype = wintypes.HANDLE
+
+
+def claude_running():
+    """True while any Claude Code process (claude.exe, not the Claude desktop app) is alive."""
+    snap = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    entry = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
+    found = False
+    ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+    while ok and not found:
+        if entry.szExeFile.lower() == "claude.exe":
+            h = kernel32.OpenProcess(0x1000, False, entry.th32ProcessID)  # QUERY_LIMITED_INFORMATION
+            path = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(1024)
+            if h and kernel32.QueryFullProcessImageNameW(h, 0, path, ctypes.byref(size)):
+                found = "anthropicclaude" not in path.value.lower()  # desktop app install folder
+            if h:
+                kernel32.CloseHandle(h)
+        ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    kernel32.CloseHandle(snap)
+    return found
 
 
 def cursor_pos():
@@ -232,75 +264,99 @@ class BLENDFUNCTION(ctypes.Structure):
                 ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
 
 
+class GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [("GdiplusVersion", ctypes.c_uint32), ("DebugEventCallback", ctypes.c_void_p),
+                ("SuppressBackgroundThread", wintypes.BOOL), ("SuppressExternalCodecs", wintypes.BOOL)]
+
+
+VP, F, PVP = ctypes.c_void_p, ctypes.c_float, ctypes.POINTER(ctypes.c_void_p)
 gdi32 = ctypes.windll.gdi32
-gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
-gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
-gdi32.CreateDIBSection.restype = ctypes.c_void_p
-gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT,
-                                   ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, wintypes.DWORD]
-gdi32.SelectObject.restype = ctypes.c_void_p
-gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
-gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
-user32.GetDC.restype = ctypes.c_void_p
-user32.GetDC.argtypes = [ctypes.c_void_p]
-user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-user32.UpdateLayeredWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.POINTER(wintypes.POINT),
-                                       ctypes.POINTER(wintypes.SIZE), ctypes.c_void_p,
-                                       ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
-                                       ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]
+gdiplus = ctypes.windll.gdiplus
+for fn, res, args in [
+    (gdi32.CreateCompatibleDC, VP, [VP]),
+    (gdi32.CreateDIBSection, VP, [VP, VP, wintypes.UINT, PVP, VP, wintypes.DWORD]),
+    (gdi32.SelectObject, VP, [VP, VP]),
+    (gdi32.DeleteObject, wintypes.BOOL, [VP]),
+    (gdi32.DeleteDC, wintypes.BOOL, [VP]),
+    (user32.GetDC, VP, [VP]),
+    (user32.ReleaseDC, ctypes.c_int, [VP, VP]),
+    (user32.UpdateLayeredWindow, wintypes.BOOL,
+     [wintypes.HWND, VP, ctypes.POINTER(wintypes.POINT), ctypes.POINTER(wintypes.SIZE), VP,
+      ctypes.POINTER(wintypes.POINT), wintypes.DWORD, ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD]),
+    (gdiplus.GdiplusStartup, ctypes.c_int, [ctypes.POINTER(ctypes.c_size_t), VP, VP]),
+    (gdiplus.GdipCreateBitmapFromScan0, ctypes.c_int, [ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                                      ctypes.c_int, VP, PVP]),
+    (gdiplus.GdipGetImageGraphicsContext, ctypes.c_int, [VP, PVP]),
+    (gdiplus.GdipSetSmoothingMode, ctypes.c_int, [VP, ctypes.c_int]),
+    (gdiplus.GdipCreatePen1, ctypes.c_int, [ctypes.c_uint32, F, ctypes.c_int, PVP]),
+    (gdiplus.GdipDrawEllipse, ctypes.c_int, [VP, VP, F, F, F, F]),
+    (gdiplus.GdipDeletePen, ctypes.c_int, [VP]),
+    (gdiplus.GdipCreateSolidFill, ctypes.c_int, [ctypes.c_uint32, PVP]),
+    (gdiplus.GdipFillEllipse, ctypes.c_int, [VP, VP, F, F, F, F]),
+    (gdiplus.GdipDeleteBrush, ctypes.c_int, [VP]),
+    (gdiplus.GdipDeleteGraphics, ctypes.c_int, [VP]),
+    (gdiplus.GdipDisposeImage, ctypes.c_int, [VP]),
+]:
+    fn.restype, fn.argtypes = res, args
+
+_gdip_token = ctypes.c_size_t()
+gdiplus.GdiplusStartup(ctypes.byref(_gdip_token), ctypes.byref(GdiplusStartupInput(1)), None)
 
 
-def present(hwnd, x, y, bgra):
-    """Show a premultiplied BGRA image (h, w, 4 uint8) as the window's per-pixel-alpha content."""
-    h, w = bgra.shape[:2]
+def argb(color, alpha):
+    """'#rrggbb' + 0..1 alpha -> 0xAARRGGBB."""
+    return (int(max(0.0, min(1.0, alpha)) * 255) << 24) | int(color[1:], 16)
+
+
+def present(hwnd, x, y, w, h, shapes=()):
+    """Draw anti-aliased shapes with GDI+ into a premultiplied-alpha bitmap and
+    make it the window's per-pixel-alpha content at (x, y). Nothing is kept
+    between frames, so memory stays flat.
+    shapes: ("ring", cx, cy, r, width, argb) | ("dot", cx, cy, r, argb)"""
     screen = user32.GetDC(None)
     mem = gdi32.CreateCompatibleDC(screen)
     bmi = BITMAPINFOHEADER(biSize=ctypes.sizeof(BITMAPINFOHEADER), biWidth=w, biHeight=-h,
                            biPlanes=1, biBitCount=32)
     bits = ctypes.c_void_p()
-    bmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    ctypes.memmove(bits, bgra.ctypes.data, w * h * 4)
-    old = gdi32.SelectObject(mem, bmp)
+    dib = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)  # zeroed
+    old = gdi32.SelectObject(mem, dib)
+    if shapes:
+        bmp, g = ctypes.c_void_p(), ctypes.c_void_p()
+        gdiplus.GdipCreateBitmapFromScan0(w, h, w * 4, 0x000E200B, bits, ctypes.byref(bmp))  # 32bppPARGB
+        gdiplus.GdipGetImageGraphicsContext(bmp, ctypes.byref(g))
+        gdiplus.GdipSetSmoothingMode(g, 4)  # anti-alias
+        for shape in shapes:
+            obj = ctypes.c_void_p()
+            if shape[0] == "ring":
+                _, cx, cy, r, width, color = shape
+                gdiplus.GdipCreatePen1(color, width, 2, ctypes.byref(obj))  # UnitPixel
+                gdiplus.GdipDrawEllipse(g, obj, cx - r, cy - r, 2 * r, 2 * r)
+                gdiplus.GdipDeletePen(obj)
+            else:
+                _, cx, cy, r, color = shape
+                gdiplus.GdipCreateSolidFill(color, ctypes.byref(obj))
+                gdiplus.GdipFillEllipse(g, obj, cx - r, cy - r, 2 * r, 2 * r)
+                gdiplus.GdipDeleteBrush(obj)
+        gdiplus.GdipDeleteGraphics(g)
+        gdiplus.GdipDisposeImage(bmp)
     blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
     user32.UpdateLayeredWindow(hwnd, screen, ctypes.byref(wintypes.POINT(x, y)),
                                ctypes.byref(wintypes.SIZE(w, h)), mem,
                                ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(blend), 2)  # ULW_ALPHA
     gdi32.SelectObject(mem, old)
-    gdi32.DeleteObject(bmp)
+    gdi32.DeleteObject(dib)
     gdi32.DeleteDC(mem)
     user32.ReleaseDC(None, screen)
 
 
-def bgr(color):
-    return np.array([int(color[5:7], 16), int(color[3:5], 16), int(color[1:3], 16)], np.float32) / 255
-
-
-def stamp(buf, cx, cy, ext, alpha_fn, rgb):
-    """Composite a radial shape (alpha_fn of distance from cx, cy) over buf, premultiplied."""
-    h, w = buf.shape[:2]
-    x0, x1 = max(0, int(cx - ext)), min(w, int(cx + ext) + 1)
-    y0, y1 = max(0, int(cy - ext)), min(h, int(cy + ext) + 1)
-    if x0 >= x1 or y0 >= y1:
-        return
-    ys, xs = np.ogrid[y0:y1, x0:x1]
-    a = alpha_fn(np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2).astype(np.float32))[..., None]
-    region = buf[y0:y1, x0:x1]
-    region[..., :3] = rgb * a + region[..., :3] * (1 - a)
-    region[..., 3:] = a + region[..., 3:] * (1 - a)
-
-
-WHITE = np.ones(3, np.float32)
-
-
 class Pointer:
-    """A click-through, per-pixel-alpha window: a soft glowing ring around the
-    cursor and a dotted line of glowing dots that fade out toward the new card.
-    It tracks the mouse live and fades out when the cue ends."""
+    """A click-through, per-pixel-alpha window: a crisp ring around the cursor
+    and a line of solid dots, fading out toward the new card. It tracks the
+    mouse live and fades out when the cue ends."""
 
     def __init__(self, root, scale):
         self.s = scale
-        self.cue = None           # dict(rect_fn, rgb, t0)
+        self.cue = None           # dict(rect_fn, color, t0)
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
@@ -314,11 +370,11 @@ class Pointer:
     def show(self, rect_fn, color):
         """rect_fn() -> the card's screen rect (x0, y0, x1, y1), or None once it's gone."""
         if POINTER_TIME:
-            self.cue = dict(rect_fn=rect_fn, rgb=bgr(color), t0=time.time())
+            self.cue = dict(rect_fn=rect_fn, color=color, t0=time.time())
 
     def hide(self):
         self.cue = None
-        present(self.hwnd, 0, 0, np.zeros((1, 1, 4), np.uint8))
+        present(self.hwnd, 0, 0, 1, 1)
 
     def step(self, now):
         if not self.cue:
@@ -328,7 +384,7 @@ class Pointer:
         if age > POINTER_TIME or rect is None:
             self.hide()
             return
-        s, rgb = self.s, self.cue["rgb"]
+        s, color = self.s, self.cue["color"]
         fade = min(1.0, age / 0.15, (POINTER_TIME - age) / 0.4)  # fade in, then out
         pt = cursor_pos()
         x0, y0, x1, y1 = rect
@@ -337,17 +393,13 @@ class Pointer:
         pad = int(70 * s)
         bx, by = min(pt.x, tx) - pad, min(pt.y, ty) - pad
         bw, bh = abs(pt.x - tx) + 2 * pad, abs(pt.y - ty) + 2 * pad
-        buf = np.zeros((bh, bw, 4), np.float32)
         mx, my = pt.x - bx, pt.y - by
-        # Ring: a crisp solid line (anti-aliased edges only), plus a thin ripple spreading out.
+        # Ring, plus a thin ripple spreading out of it.
         r = (24 + 3 * math.sin(age * 10)) * s
-        hw = 1.6 * s  # half the line width
-        stamp(buf, mx, my, r + hw + 2,
-              lambda d: fade * np.clip(hw + 0.5 - np.abs(d - r), 0, 1), rgb)
         ripple = (age % 0.8) / 0.8
-        rr, ra = r + ripple * 38 * s, (1 - ripple) ** 1.5 * 0.8 * fade
-        stamp(buf, mx, my, rr + 3, lambda d: ra * np.clip(0.8 * s + 0.5 - np.abs(d - rr), 0, 1),
-              rgb * 0.6 + WHITE * 0.4)
+        shapes = [("ring", mx, my, r, 3.2 * s, argb(color, fade)),
+                  ("ring", mx, my, r + ripple * 38 * s, 1.6 * s,
+                   argb(blend(color, "#ffffff", 0.4), (1 - ripple) ** 1.5 * 0.8 * fade))]
         # Solid dots from the ring to the card, marching toward it; their alpha drops on the way.
         dx, dy = tx - pt.x, ty - pt.y
         dist = math.hypot(dx, dy)
@@ -359,11 +411,9 @@ class Pointer:
             while d < dist - 4 * s:
                 k = (d - start) / max(1.0, dist - start)        # 0 at the ring, 1 at the card
                 op = fade * (1 - k) ** 1.4 * min(1.0, (d - start) / gap)
-                dr = (3.6 - 1.2 * k) * s
-                cx, cy = mx + ux * d, my + uy * d
-                stamp(buf, cx, cy, dr + 2, lambda q: op * np.clip(dr + 0.5 - q, 0, 1), rgb)
+                shapes.append(("dot", mx + ux * d, my + uy * d, (3.6 - 1.2 * k) * s, argb(color, op)))
                 d += gap
-        present(self.hwnd, bx, by, (np.clip(buf, 0, 1) * 255).astype(np.uint8))
+        present(self.hwnd, bx, by, bw, bh, shapes)
 
 
 class Overlay:
@@ -402,6 +452,17 @@ class Overlay:
         self.root.after(200, self.follow_mouse)
         self.root.after(ANIM_MS, self.animate)
         self.root.after(30_000, self.tick)
+        self.no_claude = 0
+        if AUTO_EXIT:
+            self.root.after(10_000, self.check_sessions)
+
+    def check_sessions(self):
+        """Quit after two checks in a row (~20 s) find no Claude Code process."""
+        self.no_claude = 0 if claude_running() else self.no_claude + 1
+        if self.no_claude >= 2:
+            self.root.destroy()
+            return
+        self.root.after(10_000, self.check_sessions)
 
     def px(self, v):
         return int(v * self.scale)
@@ -608,7 +669,8 @@ class Overlay:
             for sid in gone:
                 self.cards.pop(sid, None)
             self.sync()
-        self.root.after(ANIM_MS, self.animate)
+        # Full frame rate only while something is on screen; idle just polls the hotkey.
+        self.root.after(ANIM_MS if self.views or self.pointer.cue else 100, self.animate)
 
     def follow_mouse(self):
         hmon, _ = monitor_under_mouse()
@@ -629,7 +691,7 @@ def ago(ts):
 
 def main():
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        server = HTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
         return  # already running
     threading.Thread(target=server.serve_forever, daemon=True).start()
