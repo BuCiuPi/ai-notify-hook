@@ -339,15 +339,14 @@ class Pointer:
         bw, bh = abs(pt.x - tx) + 2 * pad, abs(pt.y - ty) + 2 * pad
         buf = np.zeros((bh, bw, 4), np.float32)
         mx, my = pt.x - bx, pt.y - by
-        # Ring: a soft halo with a crisp-ish centre line, plus a ripple spreading out.
+        # Ring: a crisp solid line (anti-aliased edges only), plus a thin ripple spreading out.
         r = (24 + 3 * math.sin(age * 10)) * s
-        halo, line = 9 * s, 2.2 * s
-        stamp(buf, mx, my, r + 3 * halo,
-              lambda d: fade * (0.35 * np.exp(-((d - r) / halo) ** 2) + 0.9 * np.exp(-((d - r) / line) ** 2)),
-              rgb)
+        hw = 1.6 * s  # half the line width
+        stamp(buf, mx, my, r + hw + 2,
+              lambda d: fade * np.clip(hw + 0.5 - np.abs(d - r), 0, 1), rgb)
         ripple = (age % 0.8) / 0.8
-        rr, ra = r + ripple * 38 * s, (1 - ripple) ** 1.5 * 0.6 * fade
-        stamp(buf, mx, my, rr + 8 * s, lambda d: ra * np.exp(-((d - rr) / (3 * s)) ** 2),
+        rr, ra = r + ripple * 38 * s, (1 - ripple) ** 1.5 * 0.8 * fade
+        stamp(buf, mx, my, rr + 3, lambda d: ra * np.clip(0.8 * s + 0.5 - np.abs(d - rr), 0, 1),
               rgb * 0.6 + WHITE * 0.4)
         # Dots from the ring to the card, marching toward it and fading out on the way.
         dx, dy = tx - pt.x, ty - pt.y
