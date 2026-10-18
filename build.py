@@ -3,7 +3,8 @@
     python build.py
 
 Makes a build venv with PyInstaller on first run (.venv-build), draws the icon
-(build/icon.ico), freezes ai_notify_hook.py into dist/AINotifyHook.exe, then runs
+(build/icon.ico), freezes ai_notify_hook.py into the folder dist/AINotifyHook/ (it starts fast,
+which matters as Codex and Antigravity run it once per hook event), then runs
 Inno Setup (installer.iss) to make dist/AINotifyHook-Setup-<version>.exe.
 Needs Inno Setup 6: winget install JRSoftware.InnoSetup
 """
@@ -89,11 +90,11 @@ def main():
         run(sys.executable, "-m", "venv", ".venv-build")
         run(VENV_PY, "-m", "pip", "install", "-q", "pyinstaller")
     make_icon()
-    run(VENV_PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
+    run(VENV_PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
         "--name", "AINotifyHook", "--icon", ICON, "--workpath", "build/pyinstaller", "--specpath", "build",
-        "--hidden-import", "install_hooks", "ai_notify_hook.py")
+        "--hidden-import", "install_hooks", "--hidden-import", "hook_forward", "ai_notify_hook.py")
     run(iscc(), f"/DAppVersion={VERSION}", "/Qp", "installer.iss")
-    print(f"\nBuilt dist/AINotifyHook.exe and dist/AINotifyHook-Setup-{VERSION}.exe")
+    print(f"\nBuilt dist/AINotifyHook/ and dist/AINotifyHook-Setup-{VERSION}.exe")
 
 
 if __name__ == "__main__":

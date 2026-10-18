@@ -1,21 +1,28 @@
-"""Add (or with --uninstall, remove) the AI Notify Hook entries in ~/.claude/settings.json.
+"""Add (or with --uninstall, remove) the AI Notify Hook entries in each agent's hook config:
 
-User-level hooks fire for every Claude Code session on this machine.
-A backup is written to settings.json.ai-notify-hook.bak first.
-The installed app runs this itself: `AINotifyHook.exe --install` / `--uninstall`.
+    Claude Code   ~/.claude/settings.json
+    Codex         ~/.codex/hooks.json            (only if ~/.codex exists)
+    Antigravity   ~/.gemini/config/hooks.json    (only if Antigravity is installed)
+
+User-level hooks fire for every session on this machine. Each file is backed up to
+<name>.ai-notify-hook.bak first. The installed app runs this itself: `AINotifyHook.exe --install`
+/ `--uninstall`.
 """
 
+import ctypes
 import json
+import os
 import pathlib
 import shutil
 import sys
 
+HOME = pathlib.Path.home()
 URL = "http://127.0.0.1:47821/event"
-# Hook JSON arrives on stdin; curl forwards it. "|| true" keeps the hook quiet
-# when the overlay isn't running.
+# Claude Code runs hooks in bash. Hook JSON arrives on stdin; curl forwards it.
+# "|| true" keeps the hook quiet when the overlay isn't running.
 COMMAND = f"curl -s -m 2 -H 'Content-Type: application/json' --data-binary @- {URL} >/dev/null 2>&1 || true"
 
-EVENTS = {
+CLAUDE_EVENTS = {
     "Stop": None,
     "Notification": None,
     "UserPromptSubmit": None,
@@ -23,48 +30,119 @@ EVENTS = {
     "SessionStart": None,         # records the session's window (you just opened it)
     "PreToolUse": "AskUserQuestion|ExitPlanMode",
 }
+CODEX_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "SessionEnd"]
+ANTIGRAVITY_EVENTS = ["SessionStart", "PreInvocation", "Stop"]
+ANTIGRAVITY_NAME = "ai-notify-hook"
+
+
+def no_spaces(path):
+    """The 8.3 short form of a path with spaces, so it needs no quotes in any shell."""
+    if " " not in path:
+        return path
+    buf = ctypes.create_unicode_buffer(1024)
+    return buf.value if ctypes.windll.kernel32.GetShortPathNameW(path, buf, 1024) else path
 
 
 def launch_target():
-    """How a session start should run the overlay: the built .exe, or pythonw + the script."""
+    """The command that runs the overlay: the built .exe, or pythonw + the script.
+    Unquoted with forward slashes, it runs the same from cmd, PowerShell and bash."""
     if getattr(sys, "frozen", False):
-        return f'"{pathlib.Path(sys.executable).as_posix()}"'
-    pythonw = pathlib.Path(sys.executable).with_name("pythonw.exe").as_posix()
-    script = (pathlib.Path(__file__).resolve().parent / "ai_notify_hook.py").as_posix()
-    return f'"{pythonw}" "{script}"'
+        parts = [sys.executable]
+    else:
+        parts = [str(pathlib.Path(sys.executable).with_name("pythonw.exe")),
+                 str(pathlib.Path(__file__).resolve().parent / "ai_notify_hook.py")]
+    return " ".join(no_spaces(p).replace("\\", "/") for p in parts)
 
 
-def update(uninstall=False):
-    path = pathlib.Path.home() / ".claude" / "settings.json"
-    settings = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    if path.exists():
-        shutil.copy(path, path.with_name("settings.json.ai-notify-hook.bak"))
+def hook_command(agent, event):
+    return f"{launch_target()} --hook {agent} {event}"
 
-    hooks = settings.setdefault("hooks", {})
-    # Drop any previous entries (from AI Notify Hook or its old name, FocusPing) so this is idempotent.
+
+def load(path):
+    if not path.exists():
+        return {}
+    shutil.copy(path, path.with_name(path.name + ".ai-notify-hook.bak"))
+    return json.loads(path.read_text(encoding="utf-8") or "{}")
+
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def ours(group):
+    return any("127.0.0.1:47821" in h.get("command", "") or " --hook " in h.get("command", "")
+               for h in group.get("hooks", []))
+
+
+def strip(hooks):
+    """Drop our entries (also those from the old name, FocusPing) from a Claude/Codex hooks map."""
     for event in list(hooks):
-        hooks[event] = [g for g in hooks[event]
-                        if not any("127.0.0.1:47821" in h.get("command", "") for h in g.get("hooks", []))]
+        hooks[event] = [g for g in hooks[event] if not ours(g)]
         if not hooks[event]:
             del hooks[event]
 
+
+def claude(uninstall):
+    path = HOME / ".claude" / "settings.json"
+    settings = load(path)
+    hooks = settings.setdefault("hooks", {})
+    strip(hooks)
     if not uninstall:
-        for event, matcher in EVENTS.items():
+        for event, matcher in CLAUDE_EVENTS.items():
             group = {"hooks": [{"type": "command", "command": COMMAND, "timeout": 5}]}
             if matcher:
                 group = {"matcher": matcher, **group}
             hooks.setdefault(event, []).append(group)
         # On session start: launch the overlay unless it's already listening. It quits by
-        # itself once no Claude Code process is left.
+        # itself once no agent process is left.
         launch = f"curl -s -m 1 http://127.0.0.1:47821/ >/dev/null 2>&1 || ({launch_target()} >/dev/null 2>&1 &)"
         hooks.setdefault("SessionStart", []).append(
             {"hooks": [{"type": "command", "command": launch, "timeout": 5}]})
-
     if not hooks:
         del settings["hooks"]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    return ("Removed" if uninstall else "Installed") + f" AI Notify Hook entries in {path}"
+    save(path, settings)
+    return path
+
+
+def codex(uninstall):
+    if not (HOME / ".codex").is_dir():
+        return None
+    path = HOME / ".codex" / "hooks.json"
+    if uninstall and not path.exists():
+        return None
+    data = load(path)
+    hooks = data.setdefault("hooks", {})
+    strip(hooks)
+    if not uninstall:
+        for event in CODEX_EVENTS:
+            hooks.setdefault(event, []).append(
+                {"hooks": [{"type": "command", "command": hook_command("codex", event), "timeout": 10}]})
+    save(path, data)
+    return path
+
+
+def antigravity(uninstall):
+    installed = (pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Antigravity IDE").is_dir() \
+        or (HOME / ".gemini" / "antigravity-ide").is_dir() or (HOME / ".gemini" / "antigravity-cli").is_dir()
+    path = HOME / ".gemini" / "config" / "hooks.json"
+    if not installed and not path.exists():
+        return None
+    if uninstall and not path.exists():
+        return None
+    data = load(path)
+    data.pop(ANTIGRAVITY_NAME, None)
+    if not uninstall:
+        data[ANTIGRAVITY_NAME] = {event: [{"type": "command", "command": hook_command("antigravity", event),
+                                           "timeout": 10}] for event in ANTIGRAVITY_EVENTS}
+    save(path, data)
+    return path
+
+
+def update(uninstall=False):
+    done = [p for p in (claude(uninstall), codex(uninstall), antigravity(uninstall)) if p]
+    return ("Removed" if uninstall else "Installed") + " AI Notify Hook entries in:\n" + \
+        "\n".join(f"  {p}" for p in done)
 
 
 if __name__ == "__main__":

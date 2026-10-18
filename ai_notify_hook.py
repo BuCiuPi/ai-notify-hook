@@ -1,8 +1,8 @@
-"""AI Notify Hook - an always-on-top overlay that tells you when a Claude Code
-session is done, needs a decision, or is waiting on a permission.
+"""AI Notify Hook - an always-on-top overlay that tells you when an AI coding agent
+session (Claude Code, Codex, Antigravity) is done, needs a decision, or is waiting on a permission.
 
-Claude Code hooks POST their JSON to http://127.0.0.1:47821/event
-(see install_hooks.py). The overlay shows one card per session on whichever
+Agent hooks POST their JSON to http://127.0.0.1:47821/event: Claude Code's through curl,
+Codex's and Antigravity's through `--hook <agent> <event>` (hook_forward.py; see install_hooks.py). The overlay shows one card per session on whichever
 monitor the mouse is on, and follows the mouse across monitors.
 
 Click a card to jump to its session window (x just dismisses). Right-click the tray icon (or a card) for settings.
@@ -10,14 +10,20 @@ Settings are saved to %APPDATA%/AINotifyHook/settings.json.
 Run with `pythonw ai_notify_hook.py` (no console window).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+import sys
+
+if __name__ == "__main__" and "--hook" in sys.argv:  # one hook event: forward it and exit, skipping the UI imports
+    from hook_forward import forward
+    _args = sys.argv[sys.argv.index("--hook") + 1:]
+    sys.exit(forward(*_args[:2]))
 
 import ctypes
 import json
 import math
 import os
 import queue
-import sys
 import threading
 import time
 import tkinter as tk
@@ -55,6 +61,7 @@ KINDS = {
     "waiting":    ("#58a6ff", "Waiting for you", 0x40),
 }
 NEEDS_YOU = {"decision", "permission", "waiting"}
+AGENTS = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
 
 BG = "#1c2128"
 FG = "#e6edf3"
@@ -173,14 +180,18 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
 
-def claude_running():
-    """True while any Claude Code process (claude.exe, not the Claude desktop app) is alive."""
+def agent_running():
+    """True while any agent process is alive: Claude Code (claude.exe, not the Claude desktop app),
+    Codex (codex*.exe) or Antigravity (antigravity*.exe)."""
     snap = kernel32.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
     entry = PROCESSENTRY32W(dwSize=ctypes.sizeof(PROCESSENTRY32W))
     found = False
     ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
     while ok and not found:
-        if entry.szExeFile.lower() == "claude.exe":
+        exe = entry.szExeFile.lower()
+        if exe.startswith(("codex", "antigravity")) and exe.endswith(".exe"):
+            found = True
+        elif exe == "claude.exe":
             h = kernel32.OpenProcess(0x1000, False, entry.th32ProcessID)  # QUERY_LIMITED_INFORMATION
             path = ctypes.create_unicode_buffer(1024)
             size = wintypes.DWORD(1024)
@@ -261,11 +272,37 @@ def last_assistant_text(transcript_path):
     return ""
 
 
+def normalize(ev):
+    """Map other agents' hook payloads onto Claude Code's field and event names."""
+    agent = ev.get("_agent")
+    if agent not in AGENTS:
+        ev["_agent"] = "claude"
+    if agent == "antigravity":
+        paths = ev.get("workspacePaths") or [""]
+        ev.update(session_id=ev.get("conversationId"), cwd=paths[0], transcript_path=ev.get("transcriptPath"))
+        name = ev.get("hook_event_name")
+        if name == "PreInvocation":
+            ev["hook_event_name"] = "Working"   # the agent is busy again: clear its card
+        elif name == "Stop":
+            if ev.get("fullyIdle") is False:     # background tasks still running; it isn't done
+                ev["hook_event_name"] = ""
+            reason = ev.get("terminationReason")
+            ev["last_assistant_message"] = ev.get("error") or (
+                "Stopped: hit the step limit." if reason == "max_steps_exceeded" else "Finished its turn.")
+    return ev
+
+
 def to_card(ev):
     """Map a hook payload to (kind, body), "clear", or None (ignore)."""
     name = ev.get("hook_event_name", "")
-    if name in ("UserPromptSubmit", "SessionEnd"):
+    if name in ("UserPromptSubmit", "SessionEnd", "Working"):
         return "clear"
+    if name == "PermissionRequest":  # Codex asks before running a command
+        inp = ev.get("tool_input") or {}
+        what = inp.get("description") or inp.get("command") or ev.get("tool_name") or "a tool"
+        if isinstance(what, list):
+            what = " ".join(map(str, what))
+        return "permission", f"Needs your approval: {what}"
     if name == "Stop":
         text = ev.get("last_assistant_message") or last_assistant_text(ev.get("transcript_path"))
         return "done", text or "Finished its turn."
@@ -307,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
         try:
-            ev = json.loads(raw.decode("utf-8", "replace") or "{}")
+            ev = normalize(json.loads(raw.decode("utf-8", "replace") or "{}"))
             ev["_hwnd"] = user32.GetForegroundWindow()  # read now, while the hook is firing
             events.put(ev)
             self.send_response(204)
@@ -698,7 +735,7 @@ class Tray:
              WINDOW_GLOW)
         item(root, "Point to new cards", lambda: app.set_setting("POINTER_TIME", 0 if POINTER_TIME else 2.0),
              bool(POINTER_TIME))
-        item(root, "Quit when Claude Code closes", lambda: app.set_setting("AUTO_EXIT", not AUTO_EXIT), AUTO_EXIT)
+        item(root, "Quit when no agent is running", lambda: app.set_setting("AUTO_EXIT", not AUTO_EXIT), AUTO_EXIT)
         user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
         item(root, "Test ping\tCtrl+Alt+P", app.demo)
         item(root, "Clear all", app.clear_all, grayed=not app.cards)
@@ -816,8 +853,8 @@ class Overlay:
         self.root.after(10_000, self.check_sessions)
 
     def check_sessions(self):
-        """With AUTO_EXIT, quit after two checks in a row (~20 s) find no Claude Code process."""
-        self.no_claude = 0 if not AUTO_EXIT or claude_running() else self.no_claude + 1
+        """With AUTO_EXIT, quit after two checks in a row (~20 s) find no agent process."""
+        self.no_claude = 0 if not AUTO_EXIT or agent_running() else self.no_claude + 1
         if self.no_claude >= 2:
             self.quit()
             return
@@ -917,7 +954,7 @@ class Overlay:
         self.cards.pop(sid, None)  # re-insert so the newest card is last
         self.cards[sid] = dict(kind=kind, body=shorten(body), ts=time.time(), reminded=time.time(),
                                project=os.path.basename(cwd.rstrip("\\/")) or "session",
-                               short=sid[:4], title=self.titles.get(sid, ""))
+                               short=sid[:4], title=self.titles.get(sid, ""), agent=ev.get("_agent", "claude"))
         self.beep(kind)
         return True
 
@@ -1000,6 +1037,8 @@ class Overlay:
         head.pack(fill="x")
         tk.Label(head, text=title, bg=BG, fg=color, font=("Segoe UI", 10, "bold")).pack(side="left")
         where = c["project"] if c["title"] else f"{c['project']} · {c['short']}"
+        if c["agent"] != "claude":
+            where += f" · {AGENTS[c['agent']]}"
         tk.Label(head, text=f"  {where}", bg=BG, fg=FG, font=("Segoe UI", 10)).pack(side="left")
         close = tk.Label(head, text="✕", bg=BG, fg=MUTED, font=("Segoe UI", 9), padx=self.px(4))
         close.pack(side="right")

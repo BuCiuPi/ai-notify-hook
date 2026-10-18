@@ -1,5 +1,6 @@
 ; Inno Setup script for AI Notify Hook. Built by build.py, which passes /DAppVersion=x.y.z.
-; Per-user install (no admin): %LOCALAPPDATA%\Programs\AI Notify Hook
+; Per-user install (no admin): %LOCALAPPDATA%\Programs\AINotifyHook. No spaces in the path, so
+; the hook commands written into the agents' configs need no quoting in any shell.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -10,7 +11,8 @@ AppId={{4C248478-B594-43B7-BD60-9246B4CCBBC4}
 AppName=AI Notify Hook
 AppVersion={#AppVersion}
 AppPublisher=BuCiuPie
-DefaultDirName={localappdata}\Programs\AI Notify Hook
+DefaultDirName={localappdata}\Programs\AINotifyHook
+UsePreviousAppDir=no
 DefaultGroupName=AI Notify Hook
 DisableProgramGroupPage=yes
 DisableDirPage=yes
@@ -24,14 +26,14 @@ SolidCompression=yes
 WizardStyle=modern
 
 [Files]
-Source: "dist\AINotifyHook.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\AINotifyHook\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\AI Notify Hook"; Filename: "{app}\AINotifyHook.exe"
 
 [Run]
-; Point the Claude Code hooks at the installed exe, then start it.
-Filename: "{app}\AINotifyHook.exe"; Parameters: "--install"; StatusMsg: "Adding the Claude Code hooks..."; Flags: runhidden waituntilterminated
+; Point the agents' hooks at the installed exe, then start it.
+Filename: "{app}\AINotifyHook.exe"; Parameters: "--install"; StatusMsg: "Adding the agent hooks (Claude Code, Codex, Antigravity)..."; Flags: runhidden waituntilterminated
 Filename: "{app}\AINotifyHook.exe"; Description: "Start AI Notify Hook now"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
