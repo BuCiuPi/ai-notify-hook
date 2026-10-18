@@ -10,11 +10,14 @@ Settings are saved to %APPDATA%/AINotifyHook/settings.json.
 Run with `pythonw ai_notify_hook.py` (no console window).
 """
 
+__version__ = "1.0.0"
+
 import ctypes
 import json
 import math
 import os
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -1151,6 +1154,10 @@ def ago(ts):
 
 
 def main():
+    if "--install" in sys.argv or "--uninstall" in sys.argv:  # run by the installer
+        import install_hooks
+        install_hooks.update("--uninstall" in sys.argv)
+        return
     try:
         server = HTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:

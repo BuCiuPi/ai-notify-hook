@@ -39,20 +39,37 @@ onto the taskbar to keep it visible.
 **Debug:** press **Ctrl+Alt+P** anywhere to show a test card (each press cycles Done → Decision →
 Permission → Waiting), so you can see the animations without a real session.
 
-## Setup
+## Install
 
-Needs Python 3 (with tkinter, the standard installer has it) and `curl` (built into Windows 10+).
-No pip packages.
+Download `AINotifyHook-Setup-<version>.exe` from the repo's **Releases** page and run it. No admin
+rights or Python needed. It installs to `%LOCALAPPDATA%\Programs\AI Notify Hook`, adds the Claude Code
+hooks to `~/.claude/settings.json` (backup: `settings.json.ai-notify-hook.bak`), and adds a Start-menu
+entry. Uninstall it from Windows Settings > Apps; that stops it and removes the hooks too.
+Needs `curl`, which is built into Windows 10+.
+
+## Run from source
+
+Needs Python 3 (with tkinter, the standard installer has it). No pip packages.
 
 ```sh
-python install_hooks.py          # adds the hooks to ~/.claude/settings.json (backup: settings.json.ai-notify-hook.bak)
+python install_hooks.py          # adds the hooks, pointing at this script
 pythonw ai_notify_hook.py        # start it now (later, a Claude session start launches it)
 python test_ping.py              # send 3 sample cards
 ```
 
-Already-running Claude Code sessions pick up the new hooks after a restart (or `/hooks`).
-
 Remove the hooks: `python install_hooks.py --uninstall`.
+
+## Build the installer
+
+```sh
+winget install JRSoftware.InnoSetup   # once
+python build.py                       # -> dist/AINotifyHook.exe, dist/AINotifyHook-Setup-<version>.exe
+```
+
+`build.py` makes a `.venv-build` with PyInstaller on first run, draws the icon, freezes the app into one
+exe and runs `installer.iss`. Bump `__version__` in `ai_notify_hook.py` for a new release.
+
+Already-running Claude Code sessions pick up the new hooks after a restart (or `/hooks`).
 
 **Runs only while Claude Code does:** a `SessionStart` hook launches AI Notify Hook if it isn't
 running, and it quits by itself ~20 s after the last Claude Code process (`claude.exe`, not the
