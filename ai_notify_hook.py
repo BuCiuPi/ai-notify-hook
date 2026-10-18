@@ -1,4 +1,4 @@
-"""FocusPing - an always-on-top overlay that tells you when a Claude Code
+"""AI Notify Hook - an always-on-top overlay that tells you when a Claude Code
 session is done, needs a decision, or is waiting on a permission.
 
 Claude Code hooks POST their JSON to http://127.0.0.1:47821/event
@@ -6,8 +6,8 @@ Claude Code hooks POST their JSON to http://127.0.0.1:47821/event
 monitor the mouse is on, and follows the mouse across monitors.
 
 Click a card to jump to its session window (x just dismisses). Right-click the tray icon (or a card) for settings.
-Settings are saved to %APPDATA%/FocusPing/settings.json.
-Run with `pythonw focusping.py` (no console window).
+Settings are saved to %APPDATA%/AINotifyHook/settings.json.
+Run with `pythonw ai_notify_hook.py` (no console window).
 """
 
 import ctypes
@@ -315,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"focusping ok")
+        self.wfile.write(b"ai-notify-hook ok")
 
     def log_message(self, *args):
         pass
@@ -513,13 +513,17 @@ class Pointer:
 
 
 # ---- settings file --------------------------------------------------------------
-SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FocusPing", "settings.json")
+SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AINotifyHook", "settings.json")
 SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT", "WINDOW_GLOW")
 
 
+OLD_SETTINGS_PATH = os.path.join(os.path.dirname(os.path.dirname(SETTINGS_PATH)), "FocusPing", "settings.json")
+
+
 def load_settings():
+    path = SETTINGS_PATH if os.path.exists(SETTINGS_PATH) else OLD_SETTINGS_PATH  # from before the rename
     try:
-        with open(SETTINGS_PATH, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return
@@ -615,12 +619,12 @@ class Tray:
     def __init__(self, app):
         self.app = app
         self.icons = {}
-        self.color, self.tip = MUTED, "FocusPing"
+        self.color, self.tip = MUTED, "AI Notify Hook"
         self.proc = WNDPROC(self.wndproc)  # keep a reference: ctypes callbacks must outlive the window
         hinst = kernel32.GetModuleHandleW(None)
         user32.RegisterClassW(ctypes.byref(WNDCLASSW(lpfnWndProc=self.proc, hInstance=hinst,
-                                                     lpszClassName="FocusPingTray")))
-        self.hwnd = user32.CreateWindowExW(0, "FocusPingTray", "FocusPing", 0, 0, 0, 0, 0,
+                                                     lpszClassName="AINotifyHookTray")))
+        self.hwnd = user32.CreateWindowExW(0, "AINotifyHookTray", "AI Notify Hook", 0, 0, 0, 0, 0,
                                            None, None, hinst, None)
         self.size = user32.GetSystemMetrics(49)  # SM_CXSMICON, DPI-scaled
         self.add()
@@ -696,7 +700,7 @@ class Tray:
         item(root, "Test ping\tCtrl+Alt+P", app.demo)
         item(root, "Clear all", app.clear_all, grayed=not app.cards)
         user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
-        item(root, "Quit FocusPing", app.quit)
+        item(root, "Quit AI Notify Hook", app.quit)
 
         pt = cursor_pos()
         user32.SetForegroundWindow(self.hwnd)  # so the menu closes when you click elsewhere
@@ -719,12 +723,12 @@ class Glow:
         hinst = kernel32.GetModuleHandleW(None)
         if not Glow.wndclass:
             proc = WNDPROC(ctypes.cast(user32.DefWindowProcW, ctypes.c_void_p).value)  # no Python callback
-            Glow.wndclass = (proc, WNDCLASSW(lpfnWndProc=proc, hInstance=hinst, lpszClassName="FocusPingGlow"))
+            Glow.wndclass = (proc, WNDCLASSW(lpfnWndProc=proc, hInstance=hinst, lpszClassName="AINotifyHookGlow"))
             user32.RegisterClassW(ctypes.byref(Glow.wndclass[1]))
         self.hwnds = []
         for _ in range(4):
             hwnd = user32.CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
-                                          | WS_EX_TOPMOST, "FocusPingGlow", None, 0x80000000,  # WS_POPUP
+                                          | WS_EX_TOPMOST, "AINotifyHookGlow", None, 0x80000000,  # WS_POPUP
                                           0, 0, 1, 1, None, None, hinst, None)
             present(hwnd, 0, 0, 1, 1)
             user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
@@ -847,7 +851,7 @@ class Overlay:
         """Debug: queue a fake hook event, cycling through the card kinds."""
         ev = DEMO_EVENTS[self.demo_step % len(DEMO_EVENTS)]
         self.demo_step += 1
-        events.put(dict(ev, cwd="FocusPing test"))
+        events.put(dict(ev, cwd="AI Notify Hook test"))
 
     def point_to(self, sid):
         """Ring the mouse and draw a dotted line from it to this session's card."""
@@ -975,8 +979,8 @@ class Overlay:
         top = next((k for k in ("permission", "decision", "waiting", "done") if k in kinds), None)
         needs = sum(c["kind"] in NEEDS_YOU for c in self.cards.values())
         n = len(self.cards)
-        tip = "FocusPing: no cards" if not n else \
-            f"FocusPing: {n} card{'s' * (n != 1)}" + (f", {needs} need{'s' * (needs == 1)} you" if needs else "")
+        tip = "AI Notify Hook: no cards" if not n else \
+            f"AI Notify Hook: {n} card{'s' * (n != 1)}" + (f", {needs} need{'s' * (needs == 1)} you" if needs else "")
         self.tray.set_state(KINDS[top][0] if top else MUTED, tip)
 
     def build(self, sid, c):

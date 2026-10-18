@@ -1,4 +1,4 @@
-# FocusPing
+# AI Notify Hook
 
 A small always-on-top overlay for Windows that tells you when a Claude Code session
 needs you. It shows on **whichever monitor your mouse is on** and follows it.
@@ -20,7 +20,7 @@ the card or switch to that window, the glow stays lit for 5 s (`GLOW_LINGER`), t
 to light up its window at full brightness, which helps when several session windows are tiled side by side. Turn it off in the tray menu.
 
 **Click a card** to jump to that session's window (restored if minimised); the card clears.
-FocusPing learns each session's window when you submit a prompt there (the window you typed in);
+AI Notify Hook learns each session's window when you submit a prompt there (the window you typed in);
 before that, it picks the first window whose title has the project name. **✕** dismisses a card
 without switching. A card also clears by itself when you send that session a new prompt.
 New cards slide in from the screen edge, and a ring pulses around your mouse with a
@@ -29,11 +29,11 @@ pointing to the card for 2 seconds. "Needs" cards glow (pulsing border and tint)
 and beep + shake + point again every 2 minutes. "Done" cards pulse 3 times, then sit still.
 The overlay never takes focus or shows in the taskbar.
 
-**Tray icon:** FocusPing sits in the notification area. The icon takes the colour of the most urgent
+**Tray icon:** AI Notify Hook sits in the notification area. The icon takes the colour of the most urgent
 card (red permission, amber decision, blue waiting, green done, grey none) and its tooltip counts them.
 Right-click it (or any card) for settings: position, reminder interval, auto-hide for Done cards,
 sound, pointer cue, window glow, quit-with-Claude, plus Test ping / Clear all / Quit. Settings are saved to
-`%APPDATA%\FocusPing\settings.json`. Windows puts new tray icons in the overflow (^) first; drag it
+`%APPDATA%\AINotifyHook\settings.json`. Windows puts new tray icons in the overflow (^) first; drag it
 onto the taskbar to keep it visible.
 
 **Debug:** press **Ctrl+Alt+P** anywhere to show a test card (each press cycles Done → Decision →
@@ -45,8 +45,8 @@ Needs Python 3 (with tkinter, the standard installer has it) and `curl` (built i
 No pip packages.
 
 ```sh
-python install_hooks.py          # adds the hooks to ~/.claude/settings.json (backup: settings.json.focusping.bak)
-pythonw focusping.py             # start it now (later, a Claude session start launches it)
+python install_hooks.py          # adds the hooks to ~/.claude/settings.json (backup: settings.json.ai-notify-hook.bak)
+pythonw ai_notify_hook.py        # start it now (later, a Claude session start launches it)
 python test_ping.py              # send 3 sample cards
 ```
 
@@ -54,7 +54,7 @@ Already-running Claude Code sessions pick up the new hooks after a restart (or `
 
 Remove the hooks: `python install_hooks.py --uninstall`.
 
-**Runs only while Claude Code does:** a `SessionStart` hook launches FocusPing if it isn't
+**Runs only while Claude Code does:** a `SessionStart` hook launches AI Notify Hook if it isn't
 running, and it quits by itself ~20 s after the last Claude Code process (`claude.exe`, not the
 desktop app) is gone. Turn that off with `AUTO_EXIT = False`.
 
@@ -66,8 +66,8 @@ between frames.
 
 Claude Code hooks (`Stop`, `Notification`, `UserPromptSubmit`, `SessionEnd`, and `PreToolUse`
 for `AskUserQuestion|ExitPlanMode`) pipe their JSON to `curl`, which POSTs it to
-`http://127.0.0.1:47821/event`. `focusping.py` listens there (localhost only) and draws the cards.
+`http://127.0.0.1:47821/event`. `ai_notify_hook.py` listens there (localhost only) and draws the cards.
 If the overlay isn't running, the hooks fail silently.
 
 Settings (corner, width, reminder interval, sound, auto-hide for Done cards) are constants
-at the top of `focusping.py`.
+at the top of `ai_notify_hook.py`.

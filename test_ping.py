@@ -1,4 +1,4 @@
-"""Send fake hook events to a running FocusPing so you can see the cards."""
+"""Send fake hook events to a running AI Notify Hook so you can see the cards."""
 
 import json
 import urllib.request

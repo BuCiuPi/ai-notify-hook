@@ -1,6 +1,6 @@
-"""Measure FocusPing's memory: idle, with cards, during the pointer cue, and after.
+"""Measure AI Notify Hook's memory: idle, with cards, during the pointer cue, and after.
 
-Stops any running FocusPing first (they share the port), and leaves a fresh one
+Stops any running AI Notify Hook first (they share the port), and leaves a fresh one
 running when done. Numbers are the process's private bytes and working set.
 """
 
@@ -58,7 +58,7 @@ def main():
     except OSError:
         pass
     pythonw = sys.executable.replace("python.exe", "pythonw.exe")
-    proc = subprocess.Popen([pythonw, HERE + "\\focusping.py"])
+    proc = subprocess.Popen([pythonw, HERE + "\\ai_notify_hook.py"])
     time.sleep(3)
     report("idle (no cards)", proc.pid)
     for i in range(12):
@@ -73,7 +73,7 @@ def main():
         send({"hook_event_name": "UserPromptSubmit", "session_id": f"prof{i:02d}"})
     time.sleep(1.5)
     report("cards cleared", proc.pid)
-    print(f"(FocusPing left running, pid {proc.pid})")
+    print(f"(AI Notify Hook left running, pid {proc.pid})")
 
 
 if __name__ == "__main__":
