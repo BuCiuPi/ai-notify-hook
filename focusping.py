@@ -39,6 +39,9 @@ DONE_PULSES = 3             # "done" cards pulse this many times; "needs you" ca
 SHAKE_TIME = 0.5            # wobble length on reminders
 POINTER_TIME = 2.0          # *saved: seconds the mouse ring + dotted line point at a new card (0 = off)
 AUTO_EXIT = True            # *saved: quit when no Claude Code process is left (a session start relaunches it)
+WINDOW_GLOW = True          # *saved: a glowing frame around the window of a session that needs you
+GLOW_IN = 22                # px (at 96 DPI) the glow reaches in from the window edge
+GLOW_LINGER = 5.0           # seconds the glow stays after you click the card or switch to the window
 DEBUG_HOTKEY = (0x11, 0x12, 0x50)  # Ctrl+Alt+P shows a test card (virtual-key codes; () = off)
 
 KINDS = {
@@ -106,6 +109,19 @@ def find_window(project):
 
     user32.EnumWindows(WNDENUMPROC(check), 0)
     return found[0] if found else None
+
+
+dwmapi = ctypes.windll.dwmapi
+dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+
+
+def window_rect(hwnd):
+    """The window's visible bounds (without the invisible resize border Windows 10/11 adds)."""
+    r = wintypes.RECT()
+    if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(r), ctypes.sizeof(r)):  # DWMWA_EXTENDED_FRAME_BOUNDS
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
 
 
 def focus_window(hwnd):
@@ -197,16 +213,36 @@ def shorten(text, n=BODY_CHARS):
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def last_assistant_text(transcript_path):
-    """Last assistant text block from a session transcript (JSONL)."""
+def tail_lines(transcript_path, size=256 * 1024):
+    """The last `size` bytes of a session transcript (JSONL), as lines."""
     try:
         with open(transcript_path, "rb") as f:
             f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - 256 * 1024))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            f.seek(max(0, f.tell() - size))
+            return f.read().decode("utf-8", "replace").splitlines()
     except (OSError, TypeError):
-        return ""
-    for line in reversed(lines):
+        return []
+
+
+def session_title(transcript_path):
+    """The session's name: the one given with /rename, else the title Claude Code generated.
+    Claude Code re-appends both entries as the session goes on, so the tail has them."""
+    found = {}
+    for line in reversed(tail_lines(transcript_path)):
+        for kind, key in (("custom-title", "customTitle"), ("ai-title", "aiTitle")):
+            if kind not in found and f'"type":"{kind}"' in line:
+                try:
+                    found[kind] = json.loads(line).get(key)
+                except ValueError:
+                    pass
+        if found.get("custom-title"):
+            break
+    return found.get("custom-title") or found.get("ai-title") or ""
+
+
+def last_assistant_text(transcript_path):
+    """Last assistant text block from a session transcript (JSONL)."""
+    for line in reversed(tail_lines(transcript_path)):
         try:
             entry = json.loads(line)
         except ValueError:
@@ -342,6 +378,7 @@ for fn, res, args in [
     (gdiplus.GdipSetSmoothingMode, ctypes.c_int, [VP, ctypes.c_int]),
     (gdiplus.GdipCreatePen1, ctypes.c_int, [ctypes.c_uint32, F, ctypes.c_int, PVP]),
     (gdiplus.GdipDrawEllipse, ctypes.c_int, [VP, VP, F, F, F, F]),
+    (gdiplus.GdipDrawRectangle, ctypes.c_int, [VP, VP, F, F, F, F]),
     (gdiplus.GdipDeletePen, ctypes.c_int, [VP]),
     (gdiplus.GdipCreateSolidFill, ctypes.c_int, [ctypes.c_uint32, PVP]),
     (gdiplus.GdipFillEllipse, ctypes.c_int, [VP, VP, F, F, F, F]),
@@ -364,7 +401,7 @@ def present(hwnd, x, y, w, h, shapes=()):
     """Draw anti-aliased shapes with GDI+ into a premultiplied-alpha bitmap and
     make it the window's per-pixel-alpha content at (x, y). Nothing is kept
     between frames, so memory stays flat.
-    shapes: ("ring", cx, cy, r, width, argb) | ("dot", cx, cy, r, argb)"""
+    shapes: ("ring", cx, cy, r, width, argb) | ("dot", cx, cy, r, argb) | ("rect", x, y, w, h, width, argb)"""
     screen = user32.GetDC(None)
     mem = gdi32.CreateCompatibleDC(screen)
     bmi = BITMAPINFOHEADER(biSize=ctypes.sizeof(BITMAPINFOHEADER), biWidth=w, biHeight=-h,
@@ -383,6 +420,11 @@ def present(hwnd, x, y, w, h, shapes=()):
                 _, cx, cy, r, width, color = shape
                 gdiplus.GdipCreatePen1(color, width, 2, ctypes.byref(obj))  # UnitPixel
                 gdiplus.GdipDrawEllipse(g, obj, cx - r, cy - r, 2 * r, 2 * r)
+                gdiplus.GdipDeletePen(obj)
+            elif shape[0] == "rect":
+                _, rx, ry, rw, rh, width, color = shape
+                gdiplus.GdipCreatePen1(color, width, 2, ctypes.byref(obj))
+                gdiplus.GdipDrawRectangle(g, obj, rx, ry, rw, rh)
                 gdiplus.GdipDeletePen(obj)
             else:
                 _, cx, cy, r, color = shape
@@ -472,7 +514,7 @@ class Pointer:
 
 # ---- settings file --------------------------------------------------------------
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "FocusPing", "settings.json")
-SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT")
+SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT", "WINDOW_GLOW")
 
 
 def load_settings():
@@ -645,6 +687,8 @@ class Tray:
         choice(root, "Hide Done cards after", "DONE_TTL",
                [("Never", 0), ("30 s", 30), ("1 min", 60), ("5 min", 300)])
         item(root, "Sound", lambda: app.set_setting("SOUND", not SOUND), SOUND)
+        item(root, "Glow the session's window", lambda: app.set_setting("WINDOW_GLOW", not WINDOW_GLOW),
+             WINDOW_GLOW)
         item(root, "Point to new cards", lambda: app.set_setting("POINTER_TIME", 0 if POINTER_TIME else 2.0),
              bool(POINTER_TIME))
         item(root, "Quit when Claude Code closes", lambda: app.set_setting("AUTO_EXIT", not AUTO_EXIT), AUTO_EXIT)
@@ -663,10 +707,72 @@ class Tray:
             actions[cmd]()
 
 
+class Glow:
+    """A glowing frame around a session's window: a bright line on the window edge with a
+    halo fading out of it. Drawn as four click-through strips (top, bottom, left, right),
+    so only the border is redrawn each frame, never the whole window area."""
+
+    wndclass = None
+
+    def __init__(self, scale):
+        self.s = scale
+        hinst = kernel32.GetModuleHandleW(None)
+        if not Glow.wndclass:
+            proc = WNDPROC(ctypes.cast(user32.DefWindowProcW, ctypes.c_void_p).value)  # no Python callback
+            Glow.wndclass = (proc, WNDCLASSW(lpfnWndProc=proc, hInstance=hinst, lpszClassName="FocusPingGlow"))
+            user32.RegisterClassW(ctypes.byref(Glow.wndclass[1]))
+        self.hwnds = []
+        for _ in range(4):
+            hwnd = user32.CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                                          | WS_EX_TOPMOST, "FocusPingGlow", None, 0x80000000,  # WS_POPUP
+                                          0, 0, 1, 1, None, None, hinst, None)
+            present(hwnd, 0, 0, 1, 1)
+            user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            self.hwnds.append(hwnd)
+        self.last = None
+
+    def draw(self, rect, color, level):
+        """rect: the window's screen rect, or None to hide. level: 0..1 brightness."""
+        key = (rect, color, round(level, 2)) if rect and level > 0 else None
+        if key == self.last:
+            return
+        self.last = key
+        if not key:
+            for hwnd in self.hwnds:
+                present(hwnd, 0, 0, 1, 1)
+            return
+        l, t, r, b = rect
+        s = self.s
+        i = int(GLOW_IN * s)
+        # (inset from the window edge, pen width, alpha): a solid line on the edge,
+        # then a glow fading in toward the middle of the window.
+        rects = [(2 * s, 4 * s, level)]
+        d = 5 * s
+        while d < i:
+            rects.append((d, 2 * s, level * 0.7 * (1 - d / i) ** 1.5))
+            d += 2 * s
+        side = max(1, b - t - 2 * i)
+        strips = [(l, t, r - l, i), (l, b - i, r - l, i), (l, t + i, i, side), (r - i, t + i, i, side)]
+        for hwnd, (sx, sy, sw, sh) in zip(self.hwnds, strips):
+            shapes = [("rect", l + d - sx, t + d - sy, r - l - 2 * d, b - t - 2 * d, width, argb(color, a))
+                      for d, width, a in rects]
+            # Another always-on-top app may have come up since; take the top back.
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            present(hwnd, sx, sy, sw, sh, shapes)
+
+    def destroy(self):
+        for hwnd in self.hwnds:
+            user32.DestroyWindow(hwnd)
+        self.hwnds = []
+
+
 class Overlay:
     def __init__(self):
         self.cards = {}           # session_id -> dict(kind, project, body, ts, reminded)
         self.windows = {}         # session_id -> HWND it was last prompted from
+        self.guesses = {}         # session_id -> (time, HWND or None) found by project name
+        self.titles = {}          # session_id -> session name (from its transcript)
+        self.glows = {}           # session_id -> Glow around its window
         self.views = {}           # session_id -> widgets + animation state
         self.monitor = None
         prev_focus = user32.GetForegroundWindow()
@@ -758,12 +864,25 @@ class Overlay:
 
     def open_session(self, sid):
         """Bring the session's window to the front, then dismiss its card."""
-        hwnd = self.windows.get(sid)
-        if not (hwnd and user32.IsWindow(hwnd)):
-            hwnd = find_window(self.cards[sid]["project"]) if sid in self.cards else None
+        hwnd = self.session_window(sid)
         if hwnd:
             focus_window(hwnd)
+            self.linger_glow(sid, hwnd)
         self.remove(sid)
+
+    def session_window(self, sid):
+        """The window this session was last prompted from; before that, the first window whose
+        title has the project name (looked up at most every 2 s, as it walks all windows)."""
+        hwnd = self.windows.get(sid)
+        if hwnd and user32.IsWindow(hwnd):
+            return hwnd
+        if sid not in self.cards:
+            return None
+        when, hwnd = self.guesses.get(sid, (0, None))
+        if time.time() - when > 2 or not (hwnd and user32.IsWindow(hwnd)):
+            hwnd = find_window(self.cards[sid]["project"])
+            self.guesses[sid] = (time.time(), hwnd)
+        return hwnd
 
     def handle(self, ev):
         sid = ev.get("session_id") or "unknown"
@@ -773,6 +892,9 @@ class Overlay:
             self.windows[sid] = ev["_hwnd"]
         elif name == "SessionEnd":
             self.windows.pop(sid, None)
+        title = session_title(ev.get("transcript_path"))
+        if title:
+            self.titles[sid] = title
         result = to_card(ev)
         if result is None:
             return False
@@ -788,7 +910,7 @@ class Overlay:
         self.cards.pop(sid, None)  # re-insert so the newest card is last
         self.cards[sid] = dict(kind=kind, body=shorten(body), ts=time.time(), reminded=time.time(),
                                project=os.path.basename(cwd.rstrip("\\/")) or "session",
-                               short=sid[:4])
+                               short=sid[:4], title=self.titles.get(sid, ""))
         self.beep(kind)
         return True
 
@@ -870,12 +992,15 @@ class Overlay:
         head = tk.Frame(inner, bg=BG)
         head.pack(fill="x")
         tk.Label(head, text=title, bg=BG, fg=color, font=("Segoe UI", 10, "bold")).pack(side="left")
-        tk.Label(head, text=f"  {c['project']} · {c['short']}", bg=BG, fg=FG,
-                 font=("Segoe UI", 10)).pack(side="left")
+        where = c["project"] if c["title"] else f"{c['project']} · {c['short']}"
+        tk.Label(head, text=f"  {where}", bg=BG, fg=FG, font=("Segoe UI", 10)).pack(side="left")
         close = tk.Label(head, text="✕", bg=BG, fg=MUTED, font=("Segoe UI", 9), padx=self.px(4))
         close.pack(side="right")
         ago_lbl = tk.Label(head, text=ago(c["ts"]), bg=BG, fg=MUTED, font=("Segoe UI", 9))
         ago_lbl.pack(side="right")
+        if c["title"]:
+            tk.Label(inner, text=shorten(c["title"], 60), bg=BG, fg=FG, font=("Segoe UI", 10, "bold"),
+                     justify="left", anchor="w").pack(fill="x", pady=(self.px(2), 0))
         tk.Label(inner, text=c["body"], bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
                  anchor="w", wraplength=w - self.px(40)).pack(fill="x", pady=(self.px(2), 0))
         tinted = [inner, head, *head.winfo_children(), *inner.winfo_children()]
@@ -953,12 +1078,56 @@ class Overlay:
                 tint = blend(BG, v["color"], 0.14 * t)
                 for widget in v["tinted"]:
                     widget.configure(bg=tint)
+            v["pulse"], v["active"] = t, kind in NEEDS_YOU or age < DONE_PULSES * PULSE_PERIOD
+        self.step_glows(now)
         if gone:
             for sid in gone:
                 self.cards.pop(sid, None)
+                self.guesses.pop(sid, None)
             self.sync()
         # Full frame rate only while something is on screen; idle just polls the hotkey.
-        self.root.after(ANIM_MS if self.views or self.pointer.cue else 100, self.animate)
+        self.root.after(ANIM_MS if self.views or self.glows or self.pointer.cue else 100, self.animate)
+
+    def linger_glow(self, sid, hwnd):
+        """Light the session's window at full brightness for GLOW_LINGER seconds, then fade out."""
+        if WINDOW_GLOW and hwnd and sid in self.views:
+            g = self.glows.setdefault(sid, dict(glow=Glow(self.scale), lit=False))
+            g.update(hwnd=hwnd, color=self.views[sid]["color"], linger=time.time())
+
+    def step_glows(self, now):
+        """Inner glow on the windows of sessions that need you. It pulses while you're in another
+        window; once you click the card or switch to the window it stays lit for GLOW_LINGER
+        seconds and fades. Hovering a card lights its window at full brightness."""
+        fg, pt = user32.GetForegroundWindow(), cursor_pos()
+        for sid in set(self.glows) | set(self.views):
+            v, g = self.views.get(sid), self.glows.get(sid)
+            live = WINDOW_GLOW and v and not v["leave"]
+            hwnd = self.session_window(sid) if live else g and g["hwnd"]
+            level, pulsing = 0.0, False
+            if g and g["linger"]:
+                age = now - g["linger"]
+                level = 1.0 if age < GLOW_LINGER else max(0.0, 1 - (age - GLOW_LINGER) / 0.4)
+                if not level:
+                    g.update(linger=None, lit=False)
+            elif live and hwnd:
+                rect = self.card_rect(sid)
+                if rect and rect[0] <= pt.x < rect[2] and rect[1] <= pt.y < rect[3]:
+                    level = 1.0
+                elif v["active"] and fg != hwnd:
+                    level, pulsing = 0.35 + 0.65 * v["pulse"], True
+                elif g and g["lit"] and fg == hwnd:  # you just switched to the glowing window
+                    self.linger_glow(sid, hwnd)
+                    level = 1.0
+            if not WINDOW_GLOW or not (hwnd and user32.IsWindow(hwnd)) or (not level and not live):
+                if g:
+                    self.glows.pop(sid)["glow"].destroy()
+                continue
+            if level and not g:
+                g = self.glows[sid] = dict(glow=Glow(self.scale), lit=False, linger=None)
+            if g:
+                g.update(hwnd=hwnd, color=v["color"] if v else g["color"], lit=g["lit"] or pulsing)
+                shown = level and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd)
+                g["glow"].draw(window_rect(hwnd) if shown else None, g["color"], level)
 
     def follow_mouse(self):
         hmon, _ = monitor_under_mouse()

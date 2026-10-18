@@ -10,7 +10,14 @@ needs you. It shows on **whichever monitor your mouse is on** and follows it.
 | 🔴 Needs permission | a session is waiting on a permission prompt |
 | 🔵 Waiting for you | a session has been idle waiting for input |
 
-One card per session (project folder + first 4 chars of the session id).
+One card per session. It shows the project folder and the session's name: the one you gave it
+with `/rename`, else the title Claude Code generated (read from the session transcript). Before a
+session has a name, the first 4 chars of its id are shown instead.
+
+**Window glow:** the window of a session that needs you glows from its edges inward, in the card's
+colour, pulsing while you're in another window (Done cards glow only while they pulse). When you click
+the card or switch to that window, the glow stays lit for 5 s (`GLOW_LINGER`), then fades. Hover a card
+to light up its window at full brightness, which helps when several session windows are tiled side by side. Turn it off in the tray menu.
 
 **Click a card** to jump to that session's window (restored if minimised); the card clears.
 FocusPing learns each session's window when you submit a prompt there (the window you typed in);
@@ -25,7 +32,7 @@ The overlay never takes focus or shows in the taskbar.
 **Tray icon:** FocusPing sits in the notification area. The icon takes the colour of the most urgent
 card (red permission, amber decision, blue waiting, green done, grey none) and its tooltip counts them.
 Right-click it (or any card) for settings: position, reminder interval, auto-hide for Done cards,
-sound, pointer cue, quit-with-Claude, plus Test ping / Clear all / Quit. Settings are saved to
+sound, pointer cue, window glow, quit-with-Claude, plus Test ping / Clear all / Quit. Settings are saved to
 `%APPDATA%\FocusPing\settings.json`. Windows puts new tray icons in the overflow (^) first; drag it
 onto the taskbar to keep it visible.
 
