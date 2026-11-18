@@ -10,7 +10,7 @@ Settings are saved to %APPDATA%/AINotifyHook/settings.json.
 Run with `pythonw ai_notify_hook.py` (no console window).
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import sys
 
@@ -49,6 +49,7 @@ SHAKE_TIME = 0.5            # wobble length on reminders
 POINTER_TIME = 2.0          # *saved: seconds the mouse ring + dotted line point at a new card (0 = off)
 AUTO_EXIT = True            # *saved: quit when no Claude Code process is left (a session start relaunches it)
 WINDOW_GLOW = True          # *saved: a glowing frame around the window of a session that needs you
+DEVICE_PANEL = False        # *saved: mirror cards + session usage to an ESP32 "AI Notify Panel" over Bluetooth
 GLOW_IN = 22                # px (at 96 DPI) the glow reaches in from the window edge
 GLOW_LINGER = 5.0           # seconds the glow stays after you click the card or switch to the window
 DEBUG_HOTKEY = (0x11, 0x12, 0x50)  # Ctrl+Alt+P shows a test card (virtual-key codes; () = off)
@@ -337,12 +338,25 @@ DEMO_EVENTS = [
 
 # ---- HTTP listener ------------------------------------------------------------
 events = queue.Queue()
+# Latest plan usage from Claude Code's status line (rate_limits.five_hour / .seven_day:
+# used_percentage, resets_at). Arrives often, so it is kept here, not queued as an event.
+LIMITS = {}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
+        if self.path.startswith("/statusline"):  # status line JSON, see install_hooks.statusline
+            try:
+                rl = json.loads(raw.decode("utf-8", "replace") or "{}").get("rate_limits")
+                if isinstance(rl, dict):
+                    LIMITS.update({k: v for k, v in rl.items() if isinstance(v, dict)})
+            except (ValueError, AttributeError):
+                pass
+            self.send_response(204)
+            self.end_headers()
+            return
         try:
             ev = normalize(json.loads(raw.decode("utf-8", "replace") or "{}"))
             ev["_hwnd"] = user32.GetForegroundWindow()  # read now, while the hook is firing
@@ -355,6 +369,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
+        if self.path.startswith("/limits"):  # debug: the last plan usage seen
+            self.wfile.write(json.dumps(LIMITS).encode())
+            return
         self.wfile.write(b"ai-notify-hook ok")
 
     def log_message(self, *args):
@@ -554,7 +571,8 @@ class Pointer:
 
 # ---- settings file --------------------------------------------------------------
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AINotifyHook", "settings.json")
-SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT", "WINDOW_GLOW")
+SAVED = ("CORNER", "REMIND_EVERY", "DONE_TTL", "SOUND", "POINTER_TIME", "AUTO_EXIT", "WINDOW_GLOW",
+         "DEVICE_PANEL")
 
 
 OLD_SETTINGS_PATH = os.path.join(os.path.dirname(os.path.dirname(SETTINGS_PATH)), "FocusPing", "settings.json")
@@ -652,22 +670,45 @@ def make_icon(color, size):
     return hicon.value
 
 
+WM_SHOWMENU = 0x8002              # WM_APP + 2: open the menu (posted from the Tk thread)
+
+
 class Tray:
     """The notification-area icon and its right-click menu (native Win32 menu).
-    Tk's message loop dispatches this window's messages, so it all runs on the Tk thread."""
+
+    The icon's window lives on its own thread with its own message loop. The menu's modal loop
+    (TrackPopupMenu) then only pumps this thread's messages, never Tk's: running it on the Tk
+    thread re-enters Tk/Python mid-call and Python 3.13 aborts ("PyEval_RestoreThread: ... GIL is
+    released"). Menu actions run back on the Tk thread through the events queue."""
 
     def __init__(self, app):
         self.app = app
         self.icons = {}
         self.color, self.tip = MUTED, "AI Notify Hook"
+        self.size = user32.GetSystemMetrics(49)  # SM_CXSMICON, DPI-scaled
+        self.hwnd = None
+        ready = threading.Event()
+        threading.Thread(target=self.loop, args=(ready,), daemon=True, name="tray").start()
+        ready.wait(5)
+
+    def loop(self, ready):
         self.proc = WNDPROC(self.wndproc)  # keep a reference: ctypes callbacks must outlive the window
         hinst = kernel32.GetModuleHandleW(None)
         user32.RegisterClassW(ctypes.byref(WNDCLASSW(lpfnWndProc=self.proc, hInstance=hinst,
                                                      lpszClassName="AINotifyHookTray")))
         self.hwnd = user32.CreateWindowExW(0, "AINotifyHookTray", "AI Notify Hook", 0, 0, 0, 0, 0,
                                            None, None, hinst, None)
-        self.size = user32.GetSystemMetrics(49)  # SM_CXSMICON, DPI-scaled
         self.add()
+        ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def show_menu(self):
+        """Open the menu from any thread (e.g. right-click on a card)."""
+        if self.hwnd:
+            user32.PostMessageW(self.hwnd, WM_SHOWMENU, 0, 0)
 
     def data(self):
         nid = NOTIFYICONDATAW(cbSize=ctypes.sizeof(NOTIFYICONDATAW), hWnd=self.hwnd, uID=1,
@@ -695,12 +736,15 @@ class Tray:
         shell32.Shell_NotifyIconW(2, ctypes.byref(self.data()))  # NIM_DELETE
         for h in self.icons.values():
             user32.DestroyIcon(h)
-        user32.DestroyWindow(self.hwnd)
+        user32.PostMessageW(self.hwnd, 0x0010, 0, 0)  # WM_CLOSE: destroyed on its own thread
         self.hwnd = None
 
     def wndproc(self, hwnd, msg, wparam, lparam):
-        if msg == WM_TRAY and (lparam & 0xFFFF) in (0x202, 0x205):  # left or right button up
-            self.app.root.after_idle(self.menu)
+        if (msg == WM_TRAY and (lparam & 0xFFFF) in (0x202, 0x205)) or msg == WM_SHOWMENU:  # button up
+            self.menu()  # on the tray thread
+            return 0
+        if msg == 0x0002:  # WM_DESTROY: end this thread's message loop
+            user32.PostQuitMessage(0)
             return 0
         if msg == WM_TASKBARCREATED:  # Explorer restarted: put the icon back
             self.add()
@@ -737,6 +781,11 @@ class Tray:
              bool(POINTER_TIME))
         item(root, "Quit when no agent is running", lambda: app.set_setting("AUTO_EXIT", not AUTO_EXIT), AUTO_EXIT)
         user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
+        item(root, "Mirror to ESP32 panel (Bluetooth)", lambda: app.set_setting("DEVICE_PANEL", not DEVICE_PANEL),
+             DEVICE_PANEL)
+        if app.panel:
+            item(root, f"    Panel: {app.panel.status}", grayed=True)
+        user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
         item(root, "Test ping\tCtrl+Alt+P", app.demo)
         item(root, "Clear all", app.clear_all, grayed=not app.cards)
         user32.AppendMenuW(root, MF_SEPARATOR, 0, None)
@@ -748,7 +797,7 @@ class Tray:
         user32.PostMessageW(self.hwnd, 0, 0, 0)  # WM_NULL, per the TrackPopupMenu docs
         user32.DestroyMenu(root)  # destroys the submenus too
         if actions.get(cmd):
-            actions[cmd]()
+            events.put({"_call": actions[cmd]})  # run it on the Tk thread
 
 
 class Glow:
@@ -818,6 +867,9 @@ class Overlay:
         self.titles = {}          # session_id -> session name (from its transcript)
         self.glows = {}           # session_id -> Glow around its window
         self.views = {}           # session_id -> widgets + animation state
+        self.sessions = {}        # session_id -> dict(project, agent, transcript, last, working), for the panel
+        self.usage = {}           # session_id -> device_panel.Usage (token totals from its transcript)
+        self.panel = None         # device_panel.DevicePanel while DEVICE_PANEL is on
         self.monitor = None
         prev_focus = user32.GetForegroundWindow()
         self.root = tk.Tk()
@@ -851,6 +903,8 @@ class Overlay:
         self.root.after(30_000, self.tick)
         self.no_claude = 0
         self.root.after(10_000, self.check_sessions)
+        self.set_panel(DEVICE_PANEL)
+        self.root.after(3000, self.panel_tick)
 
     def check_sessions(self):
         """With AUTO_EXIT, quit after two checks in a row (~20 s) find no agent process."""
@@ -861,6 +915,7 @@ class Overlay:
         self.root.after(10_000, self.check_sessions)
 
     def quit(self):
+        self.set_panel(False)
         self.tray.remove()
         self.root.destroy()
 
@@ -870,22 +925,70 @@ class Overlay:
         if name == "CORNER":
             self.slide_dir = -1 if CORNER.endswith("left") else 1
             self.sync()
+        if name == "DEVICE_PANEL":
+            self.set_panel(value)
 
     def px(self, v):
         return int(v * self.scale)
 
     # -- events
     def poll_events(self):
-        new = []
+        new, seen = [], False
         while not events.empty():
             ev = events.get()
+            seen = True
+            if "_call" in ev:  # a tray menu action
+                ev["_call"]()
+                continue
+            if "_panel" in ev:  # a tap / swipe on the ESP32 panel
+                sid = ev.get("id")
+                if ev["_panel"] == "open" and sid:
+                    self.open_session(sid)
+                elif ev["_panel"] == "dismiss" and sid:  # swiped away: clear its card, hide it
+                    self.remove(sid)
+                    if sid in self.sessions:
+                        self.sessions[sid]["hidden"] = True
+                continue
             if self.handle(ev):
                 new.append(ev.get("session_id") or "unknown")
         if new:
             self.sync()
             for sid in new:
                 self.point_to(sid)
+        if seen:
+            self.panel_push()
         self.root.after(100, self.poll_events)
+
+    # -- ESP32 panel (device_panel.py)
+    def set_panel(self, on):
+        if on and not self.panel:
+            import device_panel
+            self.panel = device_panel.DevicePanel(
+                lambda cmd: events.put({"_panel": cmd.get("t"), "id": cmd.get("id")}))
+            self.panel_push()
+        elif not on and self.panel:
+            self.panel.stop()
+            self.panel = None
+
+    def panel_push(self):
+        if not self.panel:
+            return
+        import device_panel
+        for sid, s in self.sessions.items():
+            path = s.get("transcript")
+            if path:
+                u = self.usage.get(sid)
+                if not u or u.path != path:
+                    u = self.usage[sid] = device_panel.Usage(path)
+                u.refresh()
+        live = {sid: c for sid, c in self.cards.items()
+                if not (self.views.get(sid) or {}).get("leave")}  # cards sliding out are gone
+        self.panel.send(device_panel.build_snapshot(self.sessions, live, self.titles, self.usage, LIMITS))
+
+    def panel_tick(self):
+        """Refresh usage and ages on the panel every few seconds."""
+        self.panel_push()
+        self.root.after(3000, self.panel_tick)
 
     def demo(self):
         """Debug: queue a fake hook event, cycling through the card kinds."""
@@ -931,6 +1034,7 @@ class Overlay:
     def handle(self, ev):
         sid = ev.get("session_id") or "unknown"
         name = ev.get("hook_event_name")
+        self.track_session(sid, name, ev)
         # You just typed into this session, so the foreground window is its window.
         if name in ("UserPromptSubmit", "SessionStart") and ev.get("_hwnd") and not own_window(ev["_hwnd"]):
             self.windows[sid] = ev["_hwnd"]
@@ -957,6 +1061,29 @@ class Overlay:
                                short=sid[:4], title=self.titles.get(sid, ""), agent=ev.get("_agent", "claude"))
         self.beep(kind)
         return True
+
+    def track_session(self, sid, name, ev):
+        """Remember every session (not only those with a card) for the panel's usage view."""
+        if name == "SessionEnd":
+            self.sessions.pop(sid, None)
+            self.usage.pop(sid, None)
+            return
+        if not name or sid == "unknown":
+            return
+        s = self.sessions.setdefault(sid, {})
+        cwd = ev.get("cwd") or ""
+        if cwd:
+            s["project"] = os.path.basename(cwd.rstrip("\\/")) or "session"
+        if ev.get("transcript_path"):
+            s["transcript"] = ev["transcript_path"]
+        s["agent"] = ev.get("_agent", "claude")
+        s["last"] = time.time()
+        s.pop("hidden", None)  # new activity brings a swiped-away session back
+        if name in ("UserPromptSubmit", "Working"):
+            s["working"] = True
+        elif name in ("Stop", "Notification", "PermissionRequest") or (
+                name == "PreToolUse" and ev.get("tool_name") in ("AskUserQuestion", "ExitPlanMode")):
+            s["working"] = False
 
     def beep(self, kind):
         if SOUND:
@@ -1052,7 +1179,7 @@ class Overlay:
         tinted = [inner, head, *head.winfo_children(), *inner.winfo_children()]
         for widget in (card, *tinted):
             widget.bind("<Button-1>", lambda e, s=sid: self.open_session(s))
-            widget.bind("<Button-3>", lambda e: self.tray.menu())
+            widget.bind("<Button-3>", lambda e: self.tray.show_menu())
         close.bind("<Button-1>", lambda e, s=sid: self.remove(s))  # dismiss without switching
         close.bind("<Enter>", lambda e: close.configure(fg=FG))
         close.bind("<Leave>", lambda e: close.configure(fg=MUTED))

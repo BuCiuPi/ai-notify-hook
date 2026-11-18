@@ -88,11 +88,12 @@ def iscc():
 def main():
     if not os.path.exists(VENV_PY):
         run(sys.executable, "-m", "venv", ".venv-build")
-        run(VENV_PY, "-m", "pip", "install", "-q", "pyinstaller")
+    run(VENV_PY, "-m", "pip", "install", "-q", "pyinstaller", "bleak")  # bleak: ESP32 panel over BLE
     make_icon()
     run(VENV_PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed",
         "--name", "AINotifyHook", "--icon", ICON, "--workpath", "build/pyinstaller", "--specpath", "build",
-        "--hidden-import", "install_hooks", "--hidden-import", "hook_forward", "ai_notify_hook.py")
+        "--hidden-import", "install_hooks", "--hidden-import", "hook_forward", "--hidden-import", "device_panel",
+        "--collect-all", "bleak", "--collect-submodules", "winrt", "ai_notify_hook.py")
     run(iscc(), f"/DAppVersion={VERSION}", "/Qp", "installer.iss")
     print(f"\nBuilt dist/AINotifyHook/ and dist/AINotifyHook-Setup-{VERSION}.exe")
 

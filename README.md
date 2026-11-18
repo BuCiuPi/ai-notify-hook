@@ -51,6 +51,25 @@ onto the taskbar to keep it visible.
 **Debug:** press **Ctrl+Alt+P** anywhere to show a test card (each press cycles Done → Decision →
 Permission → Waiting), so you can see the animations without a real session.
 
+## ESP32 panel (Bluetooth)
+
+AI Notify Hook can mirror its cards, plus each session's **usage**, to an ES3C35P ESP32-S3 3.5" board
+running the **AI Notify Panel** firmware (`ai-notify-panel/` in
+[ESP32-S3-3.5Inch](https://github.com/BuCiuPi/ESP32-S3-3.5Inch)). Turn it on with
+**Mirror to ESP32 panel (Bluetooth)** in the tray menu; the line under it shows the link status
+(searching / connected / Bluetooth unavailable / bleak missing). It finds the board by its BLE service
+and reconnects by itself.
+
+The panel shows one row per session (newest needs-you first): card colour and state, project and
+session name, the card's message, its age, and usage read from the session transcript: context size
+(tokens and a bar against the context window: 1M for `[1m]` models or past 200K, else 200K),
+output tokens, prompts typed, and the model. A new card flashes the screen in its colour; while a
+session needs you the screen edge pulses. **Tap** a row to jump to that session's window here (like
+clicking its card); **swipe it left** to dismiss its card.
+
+Running from source needs `pip install bleak` (Windows 10+, Bluetooth LE adapter). `build.py` bundles it.
+Plan-wide limits (the 5-hour / weekly % from `/usage`) are not in the transcripts, so the panel doesn't show them.
+
 ## Install
 
 Download `AINotifyHook-Setup-<version>.exe` from the repo's **Releases** page and run it. No admin

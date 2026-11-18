@@ -105,6 +105,36 @@ def claude(uninstall):
     return path
 
 
+# Plan usage (5-hour / weekly limits) only reaches Claude Code's status line command, as
+# `rate_limits` in its stdin JSON. We copy that JSON to the overlay with tee + curl and pass it
+# on unchanged, so an existing status line keeps working exactly as before.
+STATUS_URL = "http://127.0.0.1:47821/statusline"
+STATUS_POST = f"curl -s -m 1 -H 'Content-Type: application/json' --data-binary @- {STATUS_URL} >/dev/null 2>&1"
+STATUS_PREFIX = f"tee >({STATUS_POST}) | "
+STATUS_ONLY = f"{STATUS_POST}; true"
+
+
+def statusline(uninstall):
+    """Wrap (or unwrap) ~/.claude/settings.json's statusLine so the overlay sees rate_limits."""
+    path = HOME / ".claude" / "settings.json"
+    settings = load(path)
+    sl = settings.get("statusLine") or {}
+    cmd = sl.get("command", "") if sl.get("type", "command") == "command" else None
+    if cmd is None:
+        return path  # not a command status line: leave it alone
+    original = cmd[len(STATUS_PREFIX):] if cmd.startswith(STATUS_PREFIX) else ("" if cmd == STATUS_ONLY else cmd)
+    if uninstall:
+        if original:
+            settings["statusLine"] = {**sl, "command": original}
+        else:
+            settings.pop("statusLine", None)
+    else:
+        settings["statusLine"] = {**sl, "type": "command",
+                                  "command": STATUS_PREFIX + original if original else STATUS_ONLY}
+    save(path, settings)
+    return path
+
+
 def codex(uninstall):
     if not (HOME / ".codex").is_dir():
         return None
@@ -140,7 +170,9 @@ def antigravity(uninstall):
 
 
 def update(uninstall=False):
-    done = [p for p in (claude(uninstall), codex(uninstall), antigravity(uninstall)) if p]
+    claude_path = claude(uninstall)
+    statusline(uninstall)
+    done = [p for p in (claude_path, codex(uninstall), antigravity(uninstall)) if p]
     return ("Removed" if uninstall else "Installed") + " AI Notify Hook entries in:\n" + \
         "\n".join(f"  {p}" for p in done)
 
