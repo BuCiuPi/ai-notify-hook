@@ -224,7 +224,9 @@ def build_snapshot(sessions, cards, titles, usage, limits=None):
         if isinstance(pct, (int, float)) and isinstance(resets, (int, float)) and resets > now:
             lim[short] = int(round(pct))
             lim[short + "r"] = int(resets - now)
-    snap = {"t": "state", "s": rows[:MAX_SESSIONS]}
+    lt = time.localtime(now)
+    snap = {"t": "state", "s": rows[:MAX_SESSIONS],
+            "tod": lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec}  # local time of day (office window, clock)
     if lim:
         snap["lim"] = lim
     return snap
