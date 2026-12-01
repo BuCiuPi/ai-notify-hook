@@ -298,7 +298,8 @@ def to_card(ev):
     name = ev.get("hook_event_name", "")
     if name in ("UserPromptSubmit", "SessionEnd", "Working"):
         return "clear"
-    if name == "PermissionRequest":  # Codex asks before running a command
+    if name == "PermissionRequest" and ev.get("_agent") != "claude":  # Codex asks before running a command
+        # (Claude's own permission card comes from its Notification; its PermissionRequest only feeds the factory)
         inp = ev.get("tool_input") or {}
         what = inp.get("description") or inp.get("command") or ev.get("tool_name") or "a tool"
         if isinstance(what, list):
@@ -1035,6 +1036,9 @@ class Overlay:
         sid = ev.get("session_id") or "unknown"
         name = ev.get("hook_event_name")
         self.track_session(sid, name, ev)
+        if self.panel:
+            import device_panel
+            self.panel.send_event(device_panel.event_line(ev))
         # You just typed into this session, so the foreground window is its window.
         if name in ("UserPromptSubmit", "SessionStart") and ev.get("_hwnd") and not own_window(ev["_hwnd"]):
             self.windows[sid] = ev["_hwnd"]

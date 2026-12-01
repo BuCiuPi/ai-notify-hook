@@ -28,7 +28,19 @@ CLAUDE_EVENTS = {
     "UserPromptSubmit": None,
     "SessionEnd": None,
     "SessionStart": None,         # records the session's window (you just opened it)
-    "PreToolUse": "AskUserQuestion|ExitPlanMode",
+}
+# Live events for the "AI Notify Factory" board (every tool call, so `http` hooks: no process per call).
+# PreToolUse also carries AskUserQuestion / ExitPlanMode, which make the decision cards.
+CLAUDE_LIVE_EVENTS = {
+    "PreToolUse": "*",
+    "PostToolUse": "*",
+    "PostToolUseFailure": "*",
+    "PermissionRequest": "*",
+    "SubagentStart": None,
+    "SubagentStop": None,
+    "PreCompact": None,
+    "PostCompact": None,
+    "StopFailure": None,
 }
 CODEX_EVENTS = ["SessionStart", "UserPromptSubmit", "Stop", "PermissionRequest", "SessionEnd"]
 ANTIGRAVITY_EVENTS = ["SessionStart", "PreInvocation", "Stop"]
@@ -72,7 +84,7 @@ def save(path, data):
 
 def ours(group):
     return any("127.0.0.1:47821" in h.get("command", "") or " --hook " in h.get("command", "")
-               for h in group.get("hooks", []))
+               or "127.0.0.1:47821" in h.get("url", "") for h in group.get("hooks", []))
 
 
 def strip(hooks):
@@ -91,6 +103,11 @@ def claude(uninstall):
     if not uninstall:
         for event, matcher in CLAUDE_EVENTS.items():
             group = {"hooks": [{"type": "command", "command": COMMAND, "timeout": 5}]}
+            if matcher:
+                group = {"matcher": matcher, **group}
+            hooks.setdefault(event, []).append(group)
+        for event, matcher in CLAUDE_LIVE_EVENTS.items():
+            group = {"hooks": [{"type": "http", "url": URL, "timeout": 2}]}
             if matcher:
                 group = {"matcher": matcher, **group}
             hooks.setdefault(event, []).append(group)

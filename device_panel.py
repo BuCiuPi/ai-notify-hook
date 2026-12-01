@@ -4,6 +4,8 @@ over Bluetooth LE (board firmware: ESP32-S3-3.5Inch/ai-notify-panel).
 The PC is the BLE central: it finds the board by its service UUID, connects, and writes the whole
 state as one JSON line (split into MTU-sized writes) whenever it changes and every few seconds.
 The board notifies taps back: {"t":"open","id":..} / {"t":"dismiss","id":..}.
+A board named FACTORY_NAME also gets one {"t":"ev",..} line per hook event (see event_line), sent in
+order ahead of the next state line; other boards keep only the newest state line and never get them.
 
 Usage per session comes from the session transcript (JSONL): every assistant reply carries
 `message.usage`. The tracker reads only the bytes appended since the last look.
@@ -12,6 +14,7 @@ Needs `bleak` (pip install bleak). Without it the feature reports "bleak missing
 """
 
 import asyncio
+import collections
 import json
 import os
 import threading
@@ -21,6 +24,7 @@ import unicodedata
 SERVICE_UUID = "8f1e0001-6a2b-4c7e-9d3a-1b5c2e7f9a01"
 RX_UUID = "8f1e0002-6a2b-4c7e-9d3a-1b5c2e7f9a01"   # we write state here
 TX_UUID = "8f1e0003-6a2b-4c7e-9d3a-1b5c2e7f9a01"   # board notifies taps here
+FACTORY_NAME = "AI Notify Factory"
 MAX_SESSIONS = 12
 STALE_AFTER = 6 * 3600  # s: drop a session from the panel after this long without any event
 BODY_CHARS = 140
@@ -112,6 +116,8 @@ class DevicePanel:
         self.on_command = on_command
         self.status = "bleak missing" if not HAVE_BLEAK else "searching"
         self._latest = None
+        self._events = collections.deque(maxlen=64)  # ev lines for the factory board, oldest dropped
+        self.device_name = None
         self._stop = False
         self._wake = None
         self._loop = None
@@ -122,6 +128,14 @@ class DevicePanel:
 
     def send(self, snapshot):
         self._latest = (json.dumps(snapshot, separators=(",", ":")) + "\n").encode("ascii", "replace")
+        if self._loop and self._wake:
+            self._loop.call_soon_threadsafe(self._wake.set)
+
+    def send_event(self, line):
+        """One hook event as an ev line; only a factory board wants them."""
+        if line is None or self.device_name != FACTORY_NAME:
+            return
+        self._events.append((json.dumps(line, separators=(",", ":")) + "\n").encode("ascii", "replace"))
         if self._loop and self._wake:
             self._loop.call_soon_threadsafe(self._wake.set)
 
@@ -144,9 +158,15 @@ class DevicePanel:
     async def _main(self):
         while not self._stop:
             self.status = "searching"
+            names = {}
+
+            def ours(d, ad):
+                hit = SERVICE_UUID in [u.lower() for u in (ad.service_uuids or [])]
+                if hit:
+                    names[d.address] = ad.local_name or d.name
+                return hit
             try:
-                dev = await BleakScanner.find_device_by_filter(
-                    lambda d, ad: SERVICE_UUID in [u.lower() for u in (ad.service_uuids or [])], timeout=6.0)
+                dev = await BleakScanner.find_device_by_filter(ours, timeout=6.0)
             except Exception:  # Bluetooth off / no adapter
                 self.status = "Bluetooth unavailable"
                 await asyncio.sleep(10)
@@ -158,10 +178,16 @@ class DevicePanel:
             try:
                 async with BleakClient(dev, disconnected_callback=lambda c: gone.set()) as client:
                     self.status = "connected"
+                    self._events.clear()
+                    self.device_name = names.get(dev.address)
                     await client.start_notify(TX_UUID, self._on_notify)
                     sent = None
                     chunk = max(20, min(500, (client.mtu_size or 23) - 3))
                     while not self._stop and not gone.is_set():
+                        while self._events:
+                            line = self._events.popleft()
+                            for i in range(0, len(line), chunk):
+                                await client.write_gatt_char(RX_UUID, line[i:i + chunk], response=True)
                         data = self._latest
                         if data is not None and data is not sent:
                             for i in range(0, len(data), chunk):
@@ -174,6 +200,7 @@ class DevicePanel:
                             pass
             except Exception:
                 pass
+            self.device_name = None
             self.status = "searching"
             await asyncio.sleep(1)
         self.status = "off"
@@ -186,6 +213,56 @@ class DevicePanel:
                 continue
             if isinstance(cmd, dict):
                 self.on_command(cmd)
+
+
+EVENT_CODES = {
+    "SessionStart": "start", "UserPromptSubmit": "prompt", "PreToolUse": "pre", "PostToolUse": "post",
+    "PostToolUseFailure": "fail", "PermissionRequest": "perm", "Notification": "note", "SubagentStart": "sub+",
+    "SubagentStop": "sub-", "PreCompact": "cmp+", "PostCompact": "cmp-", "Stop": "stop", "StopFailure": "err",
+    "SessionEnd": "end",
+}
+
+
+def tool_detail(tool, inp):
+    """A few words on what a tool call works on: a file name, a command's program, a pattern, a host."""
+    for key in ("file_path", "notebook_path"):
+        if inp.get(key):
+            return os.path.basename(str(inp[key]).rstrip("\\/"))
+    if inp.get("command"):
+        words = str(inp["command"]).split()
+        return os.path.basename(words[0]) if words else ""
+    if inp.get("url"):
+        url = str(inp["url"]).split("//", 1)[-1]
+        return url.split("/", 1)[0]
+    for key in ("pattern", "query", "skill", "subagent_type", "description", "prompt"):
+        if inp.get(key):
+            return str(inp[key])
+    return tool.split("__")[-1] if tool.startswith("mcp__") else ""
+
+
+def event_line(ev):
+    """{"t":"ev","id","e","tl","x"} for the factory board, or None for an event it does not show."""
+    name = ev.get("hook_event_name", "")
+    code = EVENT_CODES.get(name)
+    sid = ev.get("session_id")
+    if not code or not sid:
+        return None
+    tool = ev.get("tool_name") or ""
+    inp = ev.get("tool_input") if isinstance(ev.get("tool_input"), dict) else {}
+    if name == "Notification":
+        x = ev.get("notification_type") or ""
+    elif name in ("SubagentStart", "SubagentStop"):
+        x = ev.get("agent_type") or ""
+    elif name in ("PreCompact", "PostCompact"):
+        x = ev.get("trigger") or ""
+    elif name == "StopFailure":
+        x = ev.get("error_type") or ev.get("error") or ""
+    elif name in ("SessionStart", "SessionEnd"):
+        x = ev.get("source") or ev.get("reason") or ""
+    else:
+        x = tool_detail(tool, inp) if tool else ""
+    return {"t": "ev", "id": sid, "e": code,
+            "tl": ascii_text("MCP" if tool.startswith("mcp__") else tool, 12), "x": ascii_text(str(x), 24)}
 
 
 def build_snapshot(sessions, cards, titles, usage, limits=None):
