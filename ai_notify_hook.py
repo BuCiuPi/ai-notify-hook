@@ -10,7 +10,7 @@ Settings are saved to %APPDATA%/AINotifyHook/settings.json.
 Run with `pythonw ai_notify_hook.py` (no console window).
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 import sys
 
