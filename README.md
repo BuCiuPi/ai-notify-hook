@@ -70,6 +70,23 @@ clicking its card); **swipe it left** to dismiss its card.
 Running from source needs `pip install bleak` (Windows 10+, Bluetooth LE adapter). `build.py` bundles it.
 Plan-wide limits (the 5-hour / weekly % from `/usage`) are not in the transcripts, so the panel doesn't show them.
 
+### Live hooks: AI Notify Factory
+
+The **AI Notify Factory** firmware (`ai-notify-factory/` in the same repo) shows Claude Code's hooks as
+they happen: one production cell per session, where every tool call is an item made by the assembler and
+carried off on a belt (failed calls go to the scrap chest), subagents are drones, a compaction runs the
+press and a finished turn ships the crate. A ticker lists the newest events. After connecting, the board
+sends `{"t":"hello","app":"factory"}`, and from then on the overlay also sends it one line per hook
+event, in order, ahead of the state lines:
+
+```json
+{"t":"ev","id":"<session id>","e":"pre","tl":"Edit","x":"main.cpp"}
+```
+
+`e` is `start`, `prompt`, `pre`, `post`, `fail`, `perm`, `note`, `sub+`, `sub-`, `cmp+`, `cmp-`, `stop`,
+`err` or `end`; `tl` the tool (`MCP` for any MCP tool), `x` a short target (a file name, a command's
+program, a pattern, a host, a subagent type). Other boards never get these lines.
+
 ## Install
 
 Download `AINotifyHook-Setup-<version>.exe` from the repo's **Releases** page and run it. No admin
@@ -122,9 +139,13 @@ between frames.
 Every agent runs a command on certain events and passes the event's JSON on stdin. That JSON ends up
 at `http://127.0.0.1:47821/event`, where `ai_notify_hook.py` listens (localhost only) and draws the cards.
 
-- **Claude Code** (`Stop`, `Notification`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`, and
-  `PreToolUse` for `AskUserQuestion|ExitPlanMode`): the hook pipes the JSON to `curl`. Claude Code runs
-  hooks in bash.
+- **Claude Code** (`Stop`, `Notification`, `UserPromptSubmit`, `SessionStart`, `SessionEnd`): the hook
+  pipes the JSON to `curl`. Claude Code runs hooks in bash. The events that come on every tool call
+  (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `SubagentStart`/`Stop`,
+  `PreCompact`/`PostCompact`, `StopFailure`) are `"type": "http"` hooks instead: Claude Code POSTs them
+  itself, so no process starts per tool call. `PreToolUse` gives the decision cards (`AskUserQuestion`,
+  `ExitPlanMode`); the rest only feed the factory board. Needs a Claude Code recent enough to have http
+  hooks and these events (tested on 2.1.333).
 - **Codex** (`SessionStart`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SessionEnd`) and
   **Antigravity** (`SessionStart`, `PreInvocation`, `Stop`): the hook runs
   `AINotifyHook.exe --hook <agent> <event>` (`hook_forward.py`), which POSTs the JSON and exits. It's an

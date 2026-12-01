@@ -184,6 +184,7 @@ class DevicePanel:
                     sent = None
                     chunk = max(20, min(500, (client.mtu_size or 23) - 3))
                     while not self._stop and not gone.is_set():
+                        self._wake.clear()  # before sending: a line queued while writing wakes the next round
                         while self._events:
                             line = self._events.popleft()
                             for i in range(0, len(line), chunk):
@@ -193,7 +194,6 @@ class DevicePanel:
                             for i in range(0, len(data), chunk):
                                 await client.write_gatt_char(RX_UUID, data[i:i + chunk], response=True)
                             sent = data
-                        self._wake.clear()
                         try:
                             await asyncio.wait_for(self._wake.wait(), timeout=1.0)
                         except asyncio.TimeoutError:
@@ -211,8 +211,13 @@ class DevicePanel:
                 cmd = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(cmd, dict):
-                self.on_command(cmd)
+            if not isinstance(cmd, dict):
+                continue
+            if cmd.get("t") == "hello":  # the board says which app it is (its name may only be in the scan response)
+                if cmd.get("app") == "factory":
+                    self.device_name = FACTORY_NAME
+                continue
+            self.on_command(cmd)
 
 
 EVENT_CODES = {

@@ -239,6 +239,18 @@ def tail_lines(transcript_path, size=256 * 1024):
         return []
 
 
+# Hooks installed only for the factory board's live view. They come on every tool call, so they skip the session
+# bookkeeping, titles, cards and panel snapshots (and do not bring back a session swiped away on a board).
+LIVE_ONLY = {"PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact"}
+
+
+def live_only(ev):
+    name = ev.get("hook_event_name")
+    if name == "PreToolUse":  # AskUserQuestion and ExitPlanMode still make decision cards
+        return ev.get("tool_name") not in ("AskUserQuestion", "ExitPlanMode")
+    return name in LIVE_ONLY
+
+
 def session_title(transcript_path):
     """The session's name: the one given with /rename, else the title Claude Code generated.
     Claude Code re-appends both entries as the session goes on, so the tail has them."""
@@ -937,9 +949,9 @@ class Overlay:
         new, seen = [], False
         while not events.empty():
             ev = events.get()
-            seen = True
             if "_call" in ev:  # a tray menu action
                 ev["_call"]()
+                seen = True
                 continue
             if "_panel" in ev:  # a tap / swipe on the ESP32 panel
                 sid = ev.get("id")
@@ -949,7 +961,14 @@ class Overlay:
                     self.remove(sid)
                     if sid in self.sessions:
                         self.sessions[sid]["hidden"] = True
+                seen = True
                 continue
+            if live_only(ev):  # a tool call and the like: only the factory board shows it
+                if self.panel:
+                    import device_panel
+                    self.panel.send_event(device_panel.event_line(ev))
+                continue
+            seen = True
             if self.handle(ev):
                 new.append(ev.get("session_id") or "unknown")
         if new:
